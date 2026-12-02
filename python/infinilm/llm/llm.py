@@ -117,13 +117,12 @@ class LLMEngine:
         self._async_abort_owner = False
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
-        if has_mamba_cache and config.enable_prefix_caching:
-            model_type = hf_config["model_type"]
-            raise RuntimeError(
-                "Prefix caching is not supported for Mamba-cache model "
-                f"{model_type!r} yet. Restart with "
-                "--disable-prefix-caching."
-            )
+        if has_mamba_cache and config.draft_model_path is not None:
+            # Speculative verify commits several accepted tokens in one
+            # output step; the scheduler's mamba snapshots assume the state
+            # row advances one aligned block boundary at a time, and the
+            # draft head has no recurrent-state path of its own.
+            raise ValueError("mamba-cache models do not support speculative decoding")
 
         if config.pipeline_parallel_size > 1 and config.pipeline_parallel_stage != 0:
             raise ValueError(
@@ -221,6 +220,7 @@ class LLMEngine:
                     "Using Mamba cache with num_blocks=%s, zero_state_index=0",
                     num_mamba_cache_blocks,
                 )
+                self._bind_mamba_state_copier()
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
 
@@ -235,6 +235,17 @@ class LLMEngine:
             f"LLMEngine initialized with model at {config.model_path} "
             f"on device {config.device}, "
             f"enable_graph={config.enable_graph}"
+        )
+
+    def _bind_mamba_state_copier(self):
+        """Give the scheduler a callback that copies mamba state rows.
+
+        Snapshots save/restore one state pool row per layer through the
+        engine: each TP rank holds a shard of the state heads on its own
+        device and copies the same row pair locally.
+        """
+        self.scheduler.mamba_state_copier = (
+            self.model_runner.model_engine.copy_mamba_state
         )
 
     def add_request(self, request: InferenceRequest):
