@@ -5,12 +5,15 @@ Scheduler - Request scheduling and batch management with Paged Attention KV Cach
 import logging
 import queue
 import threading
+import time
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from typing import List, Optional
 
 import janus
 
 from infinilm.llm.cache_manager import BlockManager, MambaCacheManager
+from infinilm.llm.mamba_snapshot_pool import MambaSnapshotPool
 from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first
 from infinilm.llm.request import InferenceRequest, RequestStatus
 
@@ -151,6 +154,17 @@ class SpeculativeCacheOps:
                     self._pending = None
 
 
+# Snapshot rows reserved from the tail of the mamba state pool. Each slot
+# holds one prefix's recurrent state across every linear-attention layer and
+# TP rank; 32 slots balance agent-style prefix reuse against ~75 MB per slot
+# on a 27B hybrid model with TP=8.
+MAMBA_SNAPSHOT_SLOTS = 32
+
+# Number of most-recent requests the logged prefix-cache hit rate
+# covers; matches the vLLM CachingMetrics default.
+PREFIX_HIT_RATE_WINDOW = 1000
+
+
 class SchedulerOutput:
     """Scheduler output containing scheduled requests and execution phase info."""
 
@@ -233,14 +247,63 @@ class Scheduler:
             ),
         )
         self.has_mamba_cache = has_mamba_cache
+        reserved_rows = 0
+        if has_mamba_cache and enable_prefix_caching:
+            # Never let the snapshot reservation starve request rows below
+            # the pool's own minimum: scale it down for small pools instead
+            # of failing startup.
+            pool_rows = num_mamba_cache_blocks or max(2, num_blocks // 4)
+            reserved_rows = max(0, min(MAMBA_SNAPSHOT_SLOTS, pool_rows - 2))
         self.mamba_cache_manager = (
-            MambaCacheManager(num_mamba_cache_blocks or max(2, num_blocks // 4))
+            MambaCacheManager(
+                num_mamba_cache_blocks or max(2, num_blocks // 4),
+                reserved_tail_rows=reserved_rows,
+            )
             if has_mamba_cache
             else None
         )
+        # Linear-attention state snapshots keyed by prefix block hash. A
+        # snapshot lets a later request with the same prefix start its
+        # prefill from the cached recurrent state instead of the zero
+        # state. Slots map to reserved rows at the tail of the state pool,
+        # so every TP rank copies the same row pair on its own device.
+        self.mamba_snapshot_pool = (
+            MambaSnapshotPool(reserved_rows)
+            if self.mamba_cache_manager is not None and enable_prefix_caching
+            else None
+        )
+        if (
+            has_mamba_cache
+            and enable_prefix_caching
+            and reserved_rows < MAMBA_SNAPSHOT_SLOTS
+        ):
+            logger.warning(
+                "Mamba state pool too small for %d snapshot slots; running with %d",
+                MAMBA_SNAPSHOT_SLOTS,
+                reserved_rows,
+            )
+        # Engine callback copying state rows between mamba rows; injected
+        # by the engine once the model is ready (None until then).
+        self.mamba_state_copier = None
+        if self.mamba_snapshot_pool is not None:
+            self.cache_manager.snapshot_evict_hook = self._on_mamba_snapshot_evicted
         self.speculative_cache_ops = SpeculativeCacheOps(self)
         self.block_size = block_size
         self.max_num_batched_tokens = max_num_batched_tokens
+        # vLLM-style periodic throughput / cache-hit logging.
+        self._stats_last_log = time.monotonic()
+        self._stats_prefill_tokens = 0
+        self._stats_decode_tokens = 0
+        self._stats_mamba_snapshot_hits = 0
+        self._stats_mamba_snapshot_saves = 0
+        # Cleared when a snapshot slot frees; gates the one-time pool-full warning.
+        self._mamba_snapshot_pool_warned = False
+        # Rolling prefix-cache hit-rate window (vLLM CachingMetrics-style):
+        # per-request (prompt_length, hits) over the most recent N requests.
+        self._prefix_query_requests = 0
+        self._prefix_query_total = 0
+        self._prefix_query_hit = 0
+        self._prefix_query_queue: deque[tuple[int, int]] = deque()
         self._decode_admission_sequence = 0
         self._decode_priority = {}
         self._paused_running_requests: List[InferenceRequest] = []
@@ -333,9 +396,7 @@ class Scheduler:
                 # hashing and model-side cache-boundary handling are supported.
                 request.initialize_block_hashes(
                     self.block_size,
-                    self.enable_prefix_caching
-                    and not self.has_mamba_cache
-                    and not request.has_multimodal_inputs,
+                    self.enable_prefix_caching and not request.has_multimodal_inputs,
                 )
                 request._paged_submitted = True
                 try:
@@ -572,11 +633,36 @@ class Scheduler:
 
             if req.num_computed_tokens == 0:
                 if self.has_mamba_cache:
+                    # A hybrid request may only reuse a KV prefix up to a
+                    # block boundary whose recurrent state snapshot exists:
+                    # the snapshot restores the linear-attention rows so the
+                    # resumed prefill starts from the cached boundary.
                     cached_block_table = []
                     num_local_computed_tokens = 0
-                    load_kv_async = False
-                    num_external_computed_tokens = 0
+                    if self.enable_prefix_caching:
+                        (
+                            snapshot_block_table,
+                            _,
+                        ) = self.cache_manager.get_computed_blocks(
+                            req.block_hashes, req.get_prompt_length() - 1
+                        )
+                        # Truncate the hit to the longest block boundary
+                        # covered by a recurrent state snapshot. Boundaries
+                        # without a snapshot have a zero state on restore.
+                        while snapshot_block_table:
+                            hit_hash = req.block_hashes[len(snapshot_block_table) - 1]
+                            if hit_hash in self.mamba_snapshot_pool.hash_to_slot:
+                                break
+                            # Unpinned blocks are released as the hit
+                            # boundary shrinks; re-pin on the final one.
+                            self.cache_manager.free_blocks([snapshot_block_table.pop()])
+                        if snapshot_block_table:
+                            cached_block_table = snapshot_block_table
+                            num_local_computed_tokens = (
+                                len(snapshot_block_table) * self.block_size
+                            )
                 else:
+                    # Plain KV prefix reuse: no recurrent state to restore.
                     if self.enable_prefix_caching:
                         (
                             cached_block_table,
@@ -587,16 +673,23 @@ class Scheduler:
                     else:
                         cached_block_table = []
                         num_local_computed_tokens = 0
-                    if self.connector is not None:
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                req, num_local_computed_tokens
-                            )
+                if self.enable_prefix_caching:
+                    self._record_prefix_query(
+                        req.get_prompt_length(), num_local_computed_tokens
+                    )
+                if self.connector is not None and not self.has_mamba_cache:
+                    ext_tokens, load_kv_async = (
+                        self.connector.get_num_new_matched_tokens(
+                            req, num_local_computed_tokens
                         )
-                        num_external_computed_tokens = ext_tokens
-                    else:
-                        load_kv_async = False
-                        num_external_computed_tokens = 0
+                    )
+                    num_external_computed_tokens = ext_tokens
+                else:
+                    # Recurrent state never crosses the KV connector (it has
+                    # no channel for it), so a mamba request must prefill
+                    # locally even under PD disaggregation.
+                    load_kv_async = False
+                    num_external_computed_tokens = 0
 
                 available_cached_tokens = (
                     num_local_computed_tokens + num_external_computed_tokens
@@ -688,6 +781,24 @@ class Scheduler:
                         )
                         deferred_requests.append(req)
                         break
+                    if num_local_computed_tokens > 0:
+                        # Cache hit: restore the prefix snapshot into the
+                        # fresh row so the resumed prefill starts from the
+                        # cached recurrent state. Must run here in the step
+                        # thread, before the row is read by any forward.
+                        hit_hash = req.block_hashes[
+                            num_local_computed_tokens // self.block_size - 1
+                        ]
+                        if (
+                            self.mamba_snapshot_pool.restore(
+                                hit_hash,
+                                self._make_snapshot_copy_fn(
+                                    req.mamba_cache_index, restore=True
+                                ),
+                            )
+                            is not None
+                        ):
+                            self._stats_mamba_snapshot_hits += 1
 
                 req.block_table = req_blocks
                 req.slot_mapping = slot_mapping
@@ -800,6 +911,19 @@ class Scheduler:
                 self._decode_admission_sequence += 1
 
         is_prefill = len(scheduled_requests) > num_decode_requests
+        if is_prefill:
+            for scheduled in scheduled_requests:
+                if scheduled.num_scheduled_tokens is not None:
+                    self._stats_prefill_tokens += scheduled.num_scheduled_tokens
+                else:
+                    self._stats_prefill_tokens += (
+                        scheduled.get_prompt_length()
+                        - scheduled.num_local_cached_tokens
+                    )
+        # Decode rows are counted inside _schedule_running (the single point
+        # where they enter a batch, whether via mixed batching at the top of
+        # schedule() or via the fallback pass below), so every generated
+        # token is counted exactly once.
         if not scheduled_requests and (not self.enable_mixed_batching or retry_whole):
             self._schedule_running(
                 scheduled_requests, seen_request_objects, self.max_batch_size
@@ -854,6 +978,7 @@ class Scheduler:
             if self.connector is not None:
                 meta = self.connector.build_connector_meta()
                 scheduler_output.kv_connector_metadata = meta
+            self._maybe_log_stats()
             return self._publish_nsa_handoff(scheduler_output)
 
         if self.connector is not None:
@@ -863,9 +988,11 @@ class Scheduler:
             )
             meta = self.connector.build_connector_meta()
             scheduler_output.kv_connector_metadata = meta
+            self._maybe_log_stats()
             return scheduler_output
 
         self._last_batch_was_prefill = False
+        self._maybe_log_stats()
         return None
 
     def _prefill_step_size(self, remaining: int, used: int) -> int:
@@ -921,6 +1048,7 @@ class Scheduler:
             req.num_blocks = len(req.block_table)
             req.num_local_cached_tokens = req.get_total_length() - 1
             scheduled_requests.append(req)
+            self._stats_decode_tokens += 1
 
     def update_waiting_for_remote_kv(self, request: InferenceRequest):
         self.remote_kv_requests.pop(request.request_id, None)
@@ -946,6 +1074,83 @@ class Scheduler:
             self.commit_computed_tokens(request, request.num_computed_tokens)
             request.num_local_cached_tokens = request.num_computed_tokens
         self.finished_receiving_kv_req_ids.discard(request.request_id)
+
+    def _on_mamba_snapshot_evicted(self, block_hash) -> int | None:
+        """Drop the snapshot for an evicted prefix hash and re-arm the
+        pool-full warning if the eviction freed a slot."""
+        slot = self.mamba_snapshot_pool.evict_for_hash(block_hash)
+        if slot is not None:
+            self._mamba_snapshot_pool_warned = False
+        return slot
+
+    def _make_snapshot_copy_fn(self, mamba_cache_index: int, restore: bool = False):
+        """Build a snapshot save/restore callback for one state row.
+
+        Row copies fan out through the engine: each TP rank holds a shard
+        of the state heads on its own device and copies the same row pair
+        locally, so no device tensors cross into the scheduler.
+
+        save copies the request row into the snapshot slot (row -> slot);
+        restore copies the snapshot back into the request row
+        (slot -> row). The engine signature is copy_mamba_state(src, dst).
+        """
+
+        def copy_row_fn(snapshot_slot: int):
+            if restore:
+                self.mamba_state_copier(snapshot_slot, mamba_cache_index)
+            else:
+                self.mamba_state_copier(mamba_cache_index, snapshot_slot)
+
+        return copy_row_fn
+
+    def _maybe_snapshot_mamba_state(
+        self, request: InferenceRequest, num_computed_tokens: int
+    ) -> None:
+        """Snapshot the request's recurrent state at a published block
+        boundary, following SGLang's per-chunk checkpoint timing: the state
+        row stays owned by the request until it finishes."""
+        if self.mamba_snapshot_pool is None:
+            return
+        boundary_blocks = num_computed_tokens // self.block_size
+        # The state row covers num_computed_tokens, but the boundary hash
+        # only claims boundary_blocks * block_size tokens (the hash chain
+        # holds full blocks only). Storing a row that covers more than its
+        # key would poison the snapshot: a later request restoring it would
+        # double-count the tokens past the boundary in its recurrent state
+        # while its attention KV is correct, so only aligned commits - where
+        # the row content and the boundary coincide exactly - may snapshot.
+        if num_computed_tokens != boundary_blocks * self.block_size:
+            return
+        if boundary_blocks == 0 or request.mamba_cache_index is None:
+            return
+        boundary_hash = request.block_hashes[boundary_blocks - 1]
+        # The first snapshot for a prefix wins; later duplicates add nothing.
+        if boundary_hash in self.mamba_snapshot_pool.hash_to_slot:
+            return
+        if self.mamba_snapshot_pool.get_num_free_slots() == 0:
+            # Evictions only free slots when whole prefixes leave the KV
+            # cache, so a full pool silently disables new snapshots. Warn
+            # once per full episode; the flag clears when a slot frees.
+            if not self._mamba_snapshot_pool_warned:
+                if self.mamba_snapshot_pool.num_snapshots == 0:
+                    logger.warning(
+                        "Mamba state pool too small for prefix snapshots; "
+                        "prefix caching degrades to plain KV reuse"
+                    )
+                else:
+                    logger.warning(
+                        "Mamba snapshot pool is full (%d slots); new prefixes "
+                        "will not be cached until old prefixes are evicted",
+                        self.mamba_snapshot_pool.num_snapshots,
+                    )
+                self._mamba_snapshot_pool_warned = True
+            return
+        slot = self.mamba_snapshot_pool.save(
+            boundary_hash,
+            self._make_snapshot_copy_fn(request.mamba_cache_index),
+        )
+        if slot is not None:
+            self._stats_mamba_snapshot_saves += 1
 
     def complete_requests(self, requests: List[InferenceRequest]):
         """Handle completed requests and free their blocks."""
@@ -1216,7 +1421,7 @@ class Scheduler:
     def commit_computed_tokens(
         self, request: InferenceRequest, num_computed_tokens: int
     ) -> None:
-        if not self.enable_prefix_caching or self.has_mamba_cache:
+        if not self.enable_prefix_caching:
             return
 
         indexed_blocks = request.num_cache_indexed_blocks
@@ -1225,15 +1430,17 @@ class Scheduler:
             len(request.block_table),
             len(request.block_hashes),
         )
-        if target_blocks == indexed_blocks:
-            return
-
-        request.num_cache_indexed_blocks = self.cache_manager.publish_computed_blocks(
-            request.block_table,
-            request.block_hashes,
-            request.num_cache_indexed_blocks,
-            num_computed_tokens,
-        )
+        if target_blocks != indexed_blocks:
+            request.num_cache_indexed_blocks = (
+                self.cache_manager.publish_computed_blocks(
+                    request.block_table,
+                    request.block_hashes,
+                    request.num_cache_indexed_blocks,
+                    num_computed_tokens,
+                )
+            )
+        if self.has_mamba_cache:
+            self._maybe_snapshot_mamba_state(request, num_computed_tokens)
 
     def update_from_output(self, model_output):
         self._ensure_scheduler_thread()
@@ -1300,6 +1507,91 @@ class Scheduler:
                     )
                     break
             req.num_computed_tokens = trusted_boundary
+
+    def _maybe_log_stats(self) -> None:
+        """vLLM-style periodic log: throughput, queue depth, cache usage.
+
+        Called from schedule(); the scheduler thread is the only writer of
+        the counters, so no lock is needed.
+        """
+        now = time.monotonic()
+        elapsed = now - self._stats_last_log
+        if elapsed < 10.0:
+            return
+        prefill_tps = self._stats_prefill_tokens / elapsed
+        decode_tps = self._stats_decode_tokens / elapsed
+        if (
+            not self._stats_prefill_tokens
+            and not self._stats_decode_tokens
+            and not self.running_queue.sync_q.qsize()
+            and not self.waiting_queue.sync_q.qsize()
+            and (not self.enable_prefix_caching or not self._prefix_query_requests)
+        ):
+            # Idle since the last log: stay quiet (SGLang-style) instead of
+            # printing a wall of zero-throughput lines every 10 seconds, but
+            # advance the window so the next active log is not diluted.
+            self._stats_last_log = now
+            return
+        self._stats_last_log = now
+        live_blocks = sum(
+            1
+            for block_id in self.cache_manager.used_block_ids
+            if self.cache_manager.blocks[block_id].ref_count > 0
+        )
+        parts = [
+            "Running: %d reqs, Waiting: %d reqs"
+            % (
+                self.running_queue.sync_q.qsize(),
+                self.waiting_queue.sync_q.qsize(),
+            ),
+            "Prefill: %.0f tok/s, Generation: %.2f tok/s" % (prefill_tps, decode_tps),
+            "KV cache usage: %.1f%% (%d/%d blocks)"
+            % (
+                100.0 * live_blocks / max(1, self.cache_manager.num_blocks),
+                live_blocks,
+                self.cache_manager.num_blocks,
+            ),
+        ]
+        if self.mamba_cache_manager is not None:
+            parts.append(
+                "Mamba rows: %d/%d used"
+                % (
+                    len(self.mamba_cache_manager.used_block_ids),
+                    self.mamba_cache_manager.num_blocks,
+                )
+            )
+        if self.enable_prefix_caching:
+            parts.append(
+                "Prefix cache hit rate: %.2f%%"
+                % (100.0 * self._prefix_query_hit / max(1, self._prefix_query_total))
+            )
+        if self.mamba_snapshot_pool is not None:
+            parts.append(
+                "Mamba snapshots: %d saved, %d restored, %d slots free"
+                % (
+                    self._stats_mamba_snapshot_saves,
+                    self._stats_mamba_snapshot_hits,
+                    self.mamba_snapshot_pool.get_num_free_slots(),
+                )
+            )
+        logger.info(" | ".join(parts))
+        self._stats_prefill_tokens = 0
+        self._stats_decode_tokens = 0
+        self._stats_mamba_snapshot_hits = 0
+        self._stats_mamba_snapshot_saves = 0
+
+    def _record_prefix_query(self, prompt_length: int, num_hits: int) -> None:
+        """Aggregate one request's prefix-cache lookup into the rolling
+        window (vLLM CachingMetrics semantics): the hit rate covers the most
+        recent N admitted requests."""
+        self._prefix_query_requests += 1
+        self._prefix_query_total += prompt_length
+        self._prefix_query_hit += num_hits
+        self._prefix_query_queue.append((prompt_length, num_hits))
+        while len(self._prefix_query_queue) > PREFIX_HIT_RATE_WINDOW:
+            old_prompt, old_hit = self._prefix_query_queue.popleft()
+            self._prefix_query_total -= old_prompt
+            self._prefix_query_hit -= old_hit
 
     def get_cache_stats(self) -> dict:
         """Get cache statistics."""

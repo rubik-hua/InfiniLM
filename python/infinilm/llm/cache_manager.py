@@ -36,16 +36,20 @@ class MambaCacheManager:
     """Manage request ownership of Mamba state cache rows.
 
     Row 0 is reserved as the permanent zero state. Request-owned rows are
-    allocated from [1, num_blocks).
+    allocated from [1, num_blocks - reserved_tail_rows); the tail rows host
+    prefix state snapshots and never join the request allocation pool.
     """
 
     ZERO_STATE_INDEX = 0
 
-    def __init__(self, num_blocks: int):
-        if num_blocks < 2:
-            raise ValueError("mamba cache pool size must be at least 2")
+    def __init__(self, num_blocks: int, reserved_tail_rows: int = 0):
+        if num_blocks < 2 + reserved_tail_rows:
+            raise ValueError("mamba cache pool size must exceed reserved snapshot rows")
         self.num_blocks = num_blocks
-        self.free_block_ids: deque[int] = deque(range(1, num_blocks))
+        self.reserved_tail_rows = reserved_tail_rows
+        self.free_block_ids: deque[int] = deque(
+            range(1, num_blocks - reserved_tail_rows)
+        )
         self.used_block_ids: Set[int] = set()
 
     def can_allocate(self) -> bool:
@@ -61,6 +65,8 @@ class MambaCacheManager:
     def free(self, block_id: int | None) -> None:
         if block_id is None or block_id == self.ZERO_STATE_INDEX:
             return
+        if block_id >= self.num_blocks - self.reserved_tail_rows:
+            raise ValueError("cannot free a reserved snapshot row")
         if block_id not in self.used_block_ids:
             return
         self.used_block_ids.remove(block_id)
@@ -84,6 +90,9 @@ class BlockManager:
         self.hash_to_block_ids: Dict[BlockHash, Set[int]] = {}
         self.free_block_ids: deque[int] = deque(range(num_blocks))
         self.used_block_ids: Set[int] = set()
+        # Set by the scheduler when mamba snapshots are active: called with
+        # a block hash whose last KV block was just evicted.
+        self.snapshot_evict_hook = None
 
     def __repr__(self) -> str:
         return (
@@ -113,6 +122,10 @@ class BlockManager:
         block_ids.remove(block.block_id)
         if not block_ids:
             del self.hash_to_block_ids[block.hash]
+            # The last KV block carrying this prefix boundary is gone, so a
+            # state snapshot pinned to it is unreachable: drop it too.
+            if self.snapshot_evict_hook is not None:
+                self.snapshot_evict_hook(block.hash)
         block.hash = EMPTY_BLOCK_HASH
 
     def _deallocate_block(self, block_id: int) -> None:
