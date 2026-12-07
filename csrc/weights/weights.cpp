@@ -1,5 +1,6 @@
 #include "weights.hpp"
 #include "runtime/runtime.hpp"
+#include <cstring>
 #include <exception>
 #include <stdexcept>
 
@@ -47,9 +48,51 @@ void LoadBatch::enqueue(Tensor destination, const Tensor &source) {
     if (count_ == capacity) {
         drain();
     }
-    pending_[count_] = {destination, source};
+    pending_[count_] = {destination, source, nullptr};
     ++count_; // Publish owners before a call that may enqueue and then throw.
     runtime_.memcpyH2D(destination->data(), source->data(), destination->nbytes(), true);
+}
+
+// Non-contiguous host sources (TP row-parallel narrow views) gather into one
+// owned buffer per tensor; the H2D still joins the batch so the stream
+// synchronizes once per batch instead of once per tensor.
+void LoadBatch::enqueue_gathered(Tensor destination, const Tensor &source) {
+    if (count_ == capacity) {
+        drain();
+    }
+    auto gathered = std::make_shared<std::vector<std::byte>>(destination->nbytes());
+    const auto *src = static_cast<const std::byte *>(source->data());
+    const auto &shape = source->shape();
+    const auto &strides = source->strides();
+    const size_t elem = source->element_size();
+    Size inner = 1;
+    size_t dim = shape.size();
+    while (dim > 0 && strides[dim - 1] == 1) {
+        inner *= shape[dim - 1];
+        --dim;
+    }
+    if (inner == 0) {
+        throw std::invalid_argument("cannot gather an empty weight view");
+    }
+    size_t outer = 1;
+    for (size_t i = 0; i < dim; ++i) {
+        outer *= static_cast<size_t>(shape[i]);
+    }
+    std::byte *dst_bytes = gathered->data();
+    for (size_t i = 0; i < outer; ++i) {
+        size_t offset = 0, rest = i;
+        for (size_t d = 0; d < dim; ++d) {
+            offset += static_cast<size_t>(rest % static_cast<size_t>(shape[d]))
+                    * static_cast<size_t>(strides[d]) * elem;
+            rest /= static_cast<size_t>(shape[d]);
+        }
+        std::memcpy(dst_bytes + i * inner * elem, src + offset, inner * elem);
+    }
+    auto view = Tensor::from_blob(
+        gathered->data(), destination->shape(), destination->dtype(), destination->device());
+    pending_[count_] = {destination, view, std::move(gathered)};
+    ++count_;
+    runtime_.memcpyH2D(destination->data(), view->data(), destination->nbytes(), true);
 }
 
 Weight::Weight(const Tensor &tensor, Size dim, Size rank, Size ranks, Size shards)
@@ -109,15 +152,24 @@ Tensor Weight::select_source(Runtime &runtime, const Tensor &source) const {
 void Weight::load_into(Runtime &runtime, const Tensor &source, LoadBatch *batch) {
     runtime.assertOwnerThread();
     const Tensor selected = select_source(runtime, source);
-    const bool asynchronous = batch && tp_dim_ != 1
+    const bool contiguous = selected->is_contiguous() && tensor_->is_contiguous();
+    const bool asynchronous = batch
                            && runtime.device().type() != infinilm::runtime::Device::Type::kCpu
                            && selected->device().type() == infinilm::runtime::Device::Type::kCpu
                            && selected->dtype() == tensor_->dtype() && selected->shape() == tensor_->shape()
-                           && selected->is_contiguous() && tensor_->is_contiguous();
+                           && contiguous;
     if (asynchronous) {
         if (tensor_->nbytes()) {
             batch->enqueue(tensor_, selected);
         }
+    } else if (batch && tensor_->nbytes()
+               && runtime.device().type() != infinilm::runtime::Device::Type::kCpu
+               && selected->device().type() == infinilm::runtime::Device::Type::kCpu
+               && selected->dtype() == tensor_->dtype() && selected->shape() == tensor_->shape()
+               && tensor_->is_contiguous() && !selected->is_contiguous()) {
+        // Row-parallel TP slices are strided narrow views of the mmap; gather
+        // into the batch's owned buffer and keep the H2D asynchronous.
+        batch->enqueue_gathered(tensor_, selected);
     } else {
         if (batch) {
             batch->drain();

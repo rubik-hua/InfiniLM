@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <runtime/tensor.hpp>
 #include <stdexcept>
@@ -32,11 +33,15 @@ private:
     struct Owners {
         Tensor destination;
         Tensor source;
+        // Gathered host image for non-contiguous sources; keeps the bytes
+        // alive until the batch drain proves the H2D completed.
+        std::shared_ptr<std::vector<std::byte>> gathered;
     };
     Runtime &runtime_;
     std::array<Owners, capacity> pending_{};
     size_t count_ = 0;
     void enqueue(Tensor destination, const Tensor &source);
+    void enqueue_gathered(Tensor destination, const Tensor &source);
 };
 
 // LM checkpoint binding: physical tensor storage plus checkpoint shard policy.
