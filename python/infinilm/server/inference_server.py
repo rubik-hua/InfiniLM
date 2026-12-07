@@ -574,6 +574,28 @@ class InferenceServer:
             logger.info(f"Request {request_id} was cancelled")
             raise
 
+        except ValueError as e:
+            # Same client-error mapping for the streaming path: emit the
+            # error as an SSE chunk (headers already sent) with a 400-style
+            # body, then end the stream.
+            logger.info(f"Rejected stream request {request_id}: {e}")
+            yield sse_json(
+                {
+                    "error": {
+                        "message": str(e),
+                        "type": "invalid_request_error",
+                    }
+                }
+            )
+            yield sse_json(
+                chunk_json(
+                    request_id,
+                    content=f"[Error: {str(e)}]",
+                    finish_reason="error",
+                    model=self.model_id,
+                )
+            )
+
         except Exception as e:
             logger.error(f"Stream error for {request_id}: {e}", exc_info=True)
             _abort_reason = FinishReason.ERROR
@@ -678,6 +700,15 @@ class InferenceServer:
         except asyncio.CancelledError:
             logger.info(f"Request {request_id} was cancelled")
             raise
+
+        except ValueError as e:
+            # Request validation (e.g. prompt+max_tokens beyond the cache
+            # budget) is a client error, not a server fault: return 400.
+            logger.info(f"Rejected request {request_id}: {e}")
+            return JSONResponse(
+                content={"error": {"message": str(e), "type": "invalid_request_error"}},
+                status_code=400,
+            )
 
         except Exception as e:
             logger.error(f"Chat error for {request_id}: {e}", exc_info=True)

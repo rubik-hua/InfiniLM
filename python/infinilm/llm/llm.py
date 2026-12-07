@@ -175,6 +175,14 @@ class LLMEngine:
             max_position_embeddings = llm_config.get(
                 "max_position_embeddings", config.max_cache_len
             )
+            # Worst-case request budget for admission checks: the paged
+            # pool holds num_blocks * block_size tokens (matches the
+            # scheduler's block accounting), and the model itself caps at
+            # max_position_embeddings. AddRequest rejects early over both.
+            self._max_request_tokens = min(
+                config.num_blocks * config.block_size,
+                int(max_position_embeddings),
+            )
             num_mamba_cache_blocks = max(2, config.num_blocks // 4)
 
             max_num_batched_tokens = int(
@@ -1223,6 +1231,26 @@ class AsyncLLMEngine:
             )
 
         sampling_params = _resolve_sampling_params(sampling_params, self.config)
+
+        # Reject early what the scheduler can never admit: with the paged
+        # cache there is no preemption, so a request whose worst case
+        # (prompt + max_tokens) exceeds the pool or the model context would
+        # either hang in the waiting queue forever or exhaust the cache
+        # mid-decode and take the engine down. vLLM-style client error: the
+        # server layer maps ValueError to HTTP 400.
+        max_request_tokens = getattr(self, "_max_request_tokens", None)
+        if max_request_tokens is not None:
+            prompt_len = len(prompt_token_ids)
+            budget = prompt_len + sampling_params.max_tokens
+            if budget > max_request_tokens:
+                raise ValueError(
+                    f"This model's maximum context length is "
+                    f"{max_request_tokens} tokens. However, you requested "
+                    f"{prompt_len} input tokens plus "
+                    f"{sampling_params.max_tokens} output tokens "
+                    f"({budget} in total), which exceeds the limit. Please "
+                    f"reduce the length of the input prompt or max_tokens."
+                )
 
         request = InferenceRequest(
             request_id=request_id,
