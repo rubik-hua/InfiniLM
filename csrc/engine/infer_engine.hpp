@@ -94,6 +94,7 @@ protected:
     // time. RankWorker queues are not reentrant for concurrent callers.
     mutable std::mutex submission_mutex_;
     bool use_mla_{false};
+    bool vocab_parallel_{false};
     std::uint64_t nsa_pool_epoch_{0};
 };
 

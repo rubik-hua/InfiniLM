@@ -146,6 +146,12 @@ InferEngine::InferEngine(
 
     // Load model config if model_path is provided, model_path must be valid, and config.json exists
     this->model_config_ = infinilm::config::ConfigFactory::createConfig(config_str);
+    // Runtime flag (vLLM-style parallel vocabulary) is plumbed through the
+    // model config JSON so model constructors need no extra parameters.
+    if (this->model_config_->get_or<bool>("vocab_parallel", false)) {
+        this->model_config_->get_config_json()["vocab_parallel"] = true;
+        vocab_parallel_ = true;
+    }
     auto infinilm_config = std::make_shared<infinilm::global_state::InfinilmConfig>(
         attention_backend,
         this->model_config_,

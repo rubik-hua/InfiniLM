@@ -76,6 +76,7 @@ class BaseConfig:
         self.enable_paged_attn = self.args.enable_paged_attn
         self.enable_prefix_caching = self.args.enable_prefix_caching
         self.use_mla = self.args.use_mla
+        self.vocab_parallel = self.args.vocab_parallel
         self.pre_transpose = self.args.pre_transpose
         self.num_blocks = self.args.num_blocks
         self.chunked_prefill_size = self.args.chunked_prefill_size
@@ -235,6 +236,11 @@ class BaseConfig:
             "--use-mla",
             action="store_true",
             help="use DeepSeek V2 MLA attention when supported",
+        )
+        self.parser.add_argument(
+            "--vocab-parallel",
+            action="store_true",
+            help="shard embed_tokens/lm_head across the vocabulary dimension (vLLM VocabParallelEmbedding/ParallelLMHead)",
         )
         self.parser.add_argument(
             "--enable-paged-attn",

@@ -192,6 +192,45 @@ def _scale_checkpoint_tensor(tensor, alpha):
     return scaled
 
 
+def _pad_vocab_tensor(tensor, padded_vocab, pad_dim):
+    """Zero-pad a checkpoint embedding/lm_head along `pad_dim` to `padded_vocab`.
+
+    Vocab-parallel weights are sharded over the padded vocabulary (vLLM
+    pads to a multiple of 64 per rank); padding rows must exist in the
+    checkpoint tensor handed to the sharded Weight loader. Rows live on CPU
+    and are concatenated before any device copy. Accepts torch.Tensor or
+    infinicore.Tensor (the borrowed CPU bridge); returns torch.Tensor.
+    """
+    import ctypes
+
+    import torch
+
+    shape = list(tensor.shape)
+    current = shape[pad_dim]
+    if current >= padded_vocab and isinstance(tensor, torch.Tensor):
+        return tensor
+    if isinstance(tensor, torch.Tensor):
+        padded = torch.zeros(
+            shape[:pad_dim] + [padded_vocab] + shape[pad_dim + 1 :],
+            dtype=tensor.dtype,
+        )
+        padded.narrow(pad_dim, 0, current).copy_(tensor)
+        return padded
+    # infinicore wrapper (borrowed CPU bridge; bf16 has no numpy mapping):
+    # allocate the padded torch buffer zero-filled, then memcpy the source
+    # rows into the leading `current` rows.
+    from ._core.utils import to_torch_dtype
+
+    padded = torch.zeros(
+        shape[:pad_dim] + [padded_vocab] + shape[pad_dim + 1 :],
+        dtype=to_torch_dtype(tensor.dtype),
+    )
+    nbytes = tensor.numel() * padded.element_size()
+    dst = padded.data_ptr()
+    ctypes.memmove(dst, tensor.data_ptr(), nbytes)
+    return padded
+
+
 def _normalize_checkpoint_tensor(tensor, eps=1e-12):
     """Keep the optional Torch bridge; native row L2 arithmetic belongs to Ops."""
     if not isinstance(tensor, infinicore.Tensor):
@@ -289,6 +328,20 @@ def load_model_state_dict_by_file(
     t1 = time.time()
 
     model_type = model.hf_config.get("model_type", "")
+    vocab_parallel = bool(model.hf_config.get("vocab_parallel", False))
+    tp_size = 1
+    dist_config = getattr(model, "distributed_config", None)
+    if dist_config is not None:
+        # DistConfig keeps tp_size in the C++ underlying only; the Python
+        # mirror is tp_device_ids (a list of length tp_size).
+        tp_size = len(getattr(dist_config, "tp_device_ids", None) or []) or 1
+    padded_vocab_size = None
+    if vocab_parallel and tp_size > 1:
+        # Mirror the C++ side (padded_vocab_size_for_tp): vLLM pads each
+        # rank shard to 64, so padded = ceil(vocab/tp)->pad64 * tp.
+        org_vocab = int(model.hf_config["vocab_size"])
+        per_rank = (org_vocab + tp_size - 1) // tp_size
+        padded_vocab_size = ((per_rank + 63) // 64) * 64 * tp_size
     is_ernie = model_type == "ernie4_5_moe_vl"
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
@@ -523,12 +576,26 @@ def load_model_state_dict_by_file(
                     ),
                     float(scale_emb),
                 )
+            if padded_vocab_size is not None and embedding_key in parameter_dtypes:
+                # Pad AFTER scaling so padding rows stay exactly zero.
+                model_param[embedding_key] = _pad_vocab_tensor(
+                    model_param[embedding_key], padded_vocab_size, 0
+                )
         if is_pipeline_parallel:
             model_param = {
                 key: tensor
                 for key, tensor in model_param.items()
                 if key in model_key_set
             }
+        if padded_vocab_size is not None and "lm_head.weight" in model_param:
+            model_param["lm_head.weight"] = _pad_vocab_tensor(
+                _prepare_checkpoint_tensor(
+                    model_param["lm_head.weight"],
+                    parameter_dtypes.get("lm_head.weight"),
+                ),
+                padded_vocab_size,
+                0,
+            )
         already_loaded_keys.extend(model_param.keys())
         model_param_infini = {}
         for key in model_param:
@@ -558,6 +625,8 @@ def load_model_state_dict_by_file(
             lm_head_tensor = _prepare_checkpoint_tensor(
                 embed_tokens_torch_unscaled, parameter_dtypes["lm_head.weight"]
             )
+            if padded_vocab_size is not None:
+                lm_head_tensor = _pad_vocab_tensor(lm_head_tensor, padded_vocab_size, 0)
             model.load_state_dict({"lm_head.weight": lm_head_tensor}, strict=False)
             already_loaded_keys.append("lm_head.weight")
             del lm_head_tensor

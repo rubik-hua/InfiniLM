@@ -48,8 +48,9 @@ public:
 
 private:
     bool use_mla_;
+    bool vocab_padded_{false};
     std::shared_ptr<DeepseekV2Model> model_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    std::shared_ptr<infinilm::layers::linear::BaseLinear> lm_head_;
 };
 
 /**

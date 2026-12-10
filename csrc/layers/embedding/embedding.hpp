@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../weights/weights.hpp"
+#include <infiniccl/infiniccl.h>
 #include <optional>
 
 namespace infinilm::layers {
@@ -10,6 +11,25 @@ using infinilm::runtime::Runtime;
 using infinilm::runtime::Shape;
 using infinilm::runtime::Size;
 using infinilm::runtime::Tensor;
+
+// Vocabulary padding for vocab-parallel sharding (vLLM parity:
+// DEFAULT_VOCAB_PADDING_SIZE in vocab_parallel_embedding.py).
+constexpr size_t kVocabPaddingSize = 64;
+
+inline size_t pad_vocab_size(size_t vocab_size, size_t pad_to = kVocabPaddingSize) {
+    return (vocab_size + pad_to - 1) / pad_to * pad_to;
+}
+
+// vLLM pads each rank shard (num_embeddings_per_partition) to `pad_to`, so the
+// global padded size is shard * tp_size — NOT the global vocab padded to
+// pad_to. Guarantees padded % (pad_to * tp_size) == 0 (e.g. 128256 @ tp=8 ->
+// 16064 * 8 = 128512, while the global pad would leave 128256, % 512 = 256).
+inline size_t padded_vocab_size_for_tp(size_t vocab_size, size_t tp_size,
+                                       size_t pad_to = kVocabPaddingSize) {
+    const size_t per_rank = (vocab_size + tp_size - 1) / tp_size;
+    const size_t shard = (per_rank + pad_to - 1) / pad_to * pad_to;
+    return shard * tp_size;
+}
 
 /**
  * @brief Embedding layer that maps indices to dense vectors
@@ -41,6 +61,17 @@ public:
               size_t embedding_dim,
               std::optional<int64_t> padding_idx = std::nullopt,
               const DataType &dtype = DataType::kFloat32);
+
+    // Vocabulary-parallel variant (vLLM VocabParallelEmbedding semantics):
+    // rows [tp_rank*shard, (tp_rank+1)*shard) of the padded vocabulary live on
+    // this rank; forward masks out-of-shard indices to zero and all-reduces the
+    // partial sums. vocab_size must already be padded to a multiple of
+    // pad_vocab_size * tp_size. communicator is borrowed and must outlive the
+    // layer (RankInfo::comm).
+    Embedding(infinilm::runtime::Runtime &runtime, size_t padded_vocab_size,
+              size_t embedding_dim, const DataType &dtype,
+              size_t tp_rank, size_t tp_size, size_t pad_vocab_size,
+              infinicclComm_t communicator);
 
     /**
      * @brief Forward pass: lookup embeddings for given indices
@@ -78,6 +109,13 @@ private:
     size_t embedding_dim_;               // Embedding dimension
     std::optional<int64_t> padding_idx_; // Optional padding index
     DataType dtype_;                     // Data type for embedding weights
+    // Vocabulary-parallel state. tp_size_ == 1 means the replicated layout.
+    size_t tp_rank_{0};
+    size_t tp_size_{1};
+    size_t org_num_embeddings_{0}; // Unpadded vocabulary size (mask bound)
+    infinicclComm_t communicator_{nullptr};
+    Tensor vocab_start_tensor_;     // Device int64 [1] shard offset (tp_rank_ * shard_rows)
+    Tensor vocab_start_tensor_i32_; // Device int32 [1] twin for int32 indices
 };
 
 } // namespace infinilm::layers

@@ -581,6 +581,7 @@ class LLM:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        vocab_parallel: bool = False,
     ):
         """Initialize LLM.
 
@@ -636,6 +637,7 @@ class LLM:
             weight_load_mode=weight_load_mode,
             skip_load=skip_load,
             enable_prefix_caching=enable_prefix_caching,
+            vocab_parallel=vocab_parallel,
         )
         self.engine = LLMEngine(config)
         self.config = config
@@ -813,6 +815,7 @@ class AsyncLLMEngine:
         static_cache_capacity: int = 1,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        vocab_parallel: bool = False,
     ):
         """Initialize AsyncLLMEngine.
 
@@ -873,6 +876,7 @@ class AsyncLLMEngine:
             skip_load=skip_load,
             weight_load_mode=weight_load_mode,
             enable_prefix_caching=enable_prefix_caching,
+            vocab_parallel=vocab_parallel,
         )
         self.engine = LLMEngine(config)
         self.engine._async_abort_owner = True

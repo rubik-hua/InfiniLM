@@ -38,6 +38,8 @@ public:
     TextModel(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
               const engine::distributed::RankInfo &rank_info, backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config) {
         models::validate_runtime_construction(model_config, runtime, rank_info);
+        // Opt-in runtime flag from the engine (vLLM-style parallel vocabulary).
+        const bool vocab_parallel = model_config->get_or<bool>("vocab_parallel", false);
         try {
 
             const auto &dtype{model_config->get_dtype()};
@@ -62,7 +64,14 @@ public:
             local_layer_end_ = local_layers.second;
 
             if (is_first_pp_stage()) {
-                embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(runtime, vocab_size, hidden_size_, std::nullopt, dtype));
+                if (vocab_parallel && tp_size_ > 1) {
+                    const size_t padded_vocab = infinilm::layers::padded_vocab_size_for_tp(vocab_size, tp_size_);
+                    embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(
+                                                                         runtime, padded_vocab, hidden_size_, dtype, tp_rank_, tp_size_,
+                                                                         infinilm::layers::kVocabPaddingSize, tp_comm_));
+                } else {
+                    embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<infinilm::layers::Embedding>(runtime, vocab_size, hidden_size_, std::nullopt, dtype));
+                }
             }
 
             layers_.reserve(local_layer_end_ - local_layer_begin_);

@@ -229,6 +229,7 @@ class InferEngine(_infinilm.InferEngine):
         moe_ep_backend="disabled",
         moe_ep_size=1,
         pre_transpose=False,
+        vocab_parallel=False,
     ):
         self.hf_config = read_hf_config(model_path)
         self.hf_generation_config = read_hf_generation_config(model_path)
@@ -254,6 +255,8 @@ class InferEngine(_infinilm.InferEngine):
             distributed_config.moe_ep_backend = moe_ep_backend
             distributed_config.moe_ep_size = moe_ep_size
 
+        if vocab_parallel:
+            self.hf_config["vocab_parallel"] = True
         hf_config_str = json.dumps(self.hf_config)
         super().__init__(
             hf_config_str,

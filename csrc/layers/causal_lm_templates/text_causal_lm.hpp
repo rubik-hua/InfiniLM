@@ -6,7 +6,10 @@
 #include "../../global_state/forward_context.hpp"
 
 #include "../../models/infinilm_model.hpp"
+#include "../embedding/embedding.hpp"
+#include "../linear/base_linear.hpp"
 #include "../linear/linear.hpp"
+#include "../linear/parallel_lm_head.hpp"
 #include "runtime/device.hpp"
 #include <cstdint>
 #include <optional>
@@ -60,6 +63,8 @@ public:
     TextCausalLM(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
                  const engine::distributed::RankInfo &rank_info, backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config) {
         models::validate_runtime_construction(model_config, runtime, rank_info);
+        // Opt-in runtime flag from the engine (vLLM-style parallel vocabulary).
+        const bool vocab_parallel = model_config->get_or<bool>("vocab_parallel", false);
         const auto head_output_dtype = detail::prepare_lm_head_output_dtype(
             *model_config, runtime.device(), model_config->get_dtype());
         int32_t shift_value = -1;
@@ -73,10 +78,20 @@ public:
             const auto &dtype{model_config->get_dtype()};
             pp_size_ = static_cast<size_t>(rank_info.pp_size);
             pp_stage_ = static_cast<size_t>(rank_info.pp_stage);
+            vocab_size_ = vocab_size;
+            vocab_padded_ = vocab_parallel && rank_info.tp_size > 1
+                         && infinilm::layers::padded_vocab_size_for_tp(vocab_size, rank_info.tp_size) != vocab_size;
 
             model_ = this->bind_child("model", std::make_shared<Model>(runtime, model_config, rank_info, attention_backend, ep_config));
             if (is_last_pp_stage()) {
-                lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                if (vocab_parallel && rank_info.tp_size > 1) {
+                    const size_t padded_vocab = infinilm::layers::padded_vocab_size_for_tp(vocab_size, rank_info.tp_size);
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ParallelLMHead>(
+                                                               runtime, hidden_size, padded_vocab, false, dtype, head_output_dtype,
+                                                               static_cast<size_t>(rank_info.tp_rank), static_cast<size_t>(rank_info.tp_size), rank_info.comm));
+                } else {
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                }
                 shift_host = infinilm::runtime::Tensor::from_blob(&shift_value, {1}, infinilm::runtime::DataType::kInt32,
                                                                   infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
                 last_token_shift_ = infinilm::runtime::Tensor::empty(runtime, {1}, infinilm::runtime::DataType::kInt32);
@@ -135,6 +150,11 @@ public:
         }
 
         auto logits = lm_head_->forward(*forward_context.runtime, lm_head_input);
+        // ParallelLMHead all-gathers padded vocab slices; narrow back to the
+        // real vocabulary so sampling never sees padding rows.
+        if (vocab_padded_ && logits->shape().back() > vocab_size_) {
+            logits = logits->narrow({{static_cast<int>(logits->shape().size()) - 1, 0, static_cast<infinilm::runtime::Size>(vocab_size_)}});
+        }
         return {logits, hidden_states};
     }
 
@@ -148,20 +168,28 @@ public:
             throw std::runtime_error("TextCausalLM::logits_from_hidden called on a non-last pipeline stage");
         }
         auto lm_head_input = hidden_states;
-        return lm_head_->forward(runtime, lm_head_input);
+        auto logits = lm_head_->forward(runtime, lm_head_input);
+        if (vocab_padded_ && logits->shape().back() > vocab_size_) {
+            logits = logits->narrow({{static_cast<int>(logits->shape().size()) - 1, 0, static_cast<infinilm::runtime::Size>(vocab_size_)}});
+        }
+        return logits;
     }
 
     Model &model() { return *model_; }
 
 protected:
     std::shared_ptr<Model> model_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    // Both variants share BaseLinear layout and the same bound name; the
+    // parallel handle additionally all-gathers padded vocab slices.
+    std::shared_ptr<infinilm::layers::linear::BaseLinear> lm_head_;
 
 private:
     bool is_last_pp_stage() const { return pp_stage_ + 1 == pp_size_; }
 
     size_t pp_size_{1};
     size_t pp_stage_{0};
+    bool vocab_padded_{false};
+    size_t vocab_size_{0};
     infinilm::runtime::Tensor last_token_shift_;
 };
 

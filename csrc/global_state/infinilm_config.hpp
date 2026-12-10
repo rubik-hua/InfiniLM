@@ -21,12 +21,14 @@ public:
                    bool use_mla = false,
                    std::string moe_ep_backend = "disabled",
                    size_t moe_ep_size = 1,
-                   bool pre_transpose = false)
+                   bool pre_transpose = false,
+                   bool vocab_parallel = false)
         : attention_backend(backend),
           use_mla(use_mla),
           moe_ep_backend(std::move(moe_ep_backend)),
           moe_ep_size(moe_ep_size),
           pre_transpose(pre_transpose),
+          vocab_parallel(vocab_parallel),
           model_config(model_config) {}
 
 public:
@@ -35,6 +37,9 @@ public:
     std::string moe_ep_backend{"disabled"};
     size_t moe_ep_size{1};
     bool pre_transpose{false};
+    // Shard embed_tokens/lm_head across the vocabulary dimension (vLLM
+    // VocabParallelEmbedding/ParallelLMHead semantics). Off = replicated.
+    bool vocab_parallel{false};
     std::shared_ptr<infinilm::config::ModelConfig> model_config;
 };
 

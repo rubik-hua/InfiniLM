@@ -143,6 +143,7 @@ class InferenceServer:
         enable_graph: bool = False,
         attn_backend: str = "default",
         use_mla: bool = False,
+        vocab_parallel: bool = False,
         skip_load: bool = False,
         weight_load_mode: str = "async",
         ignore_eos: bool = False,
@@ -207,6 +208,7 @@ class InferenceServer:
         self.enable_graph = enable_graph
         self.attn_backend = attn_backend
         self.use_mla = use_mla
+        self.vocab_parallel = vocab_parallel
         self.skip_load = skip_load
         self.weight_load_mode = weight_load_mode
         self.ignore_eos = ignore_eos
@@ -259,6 +261,7 @@ class InferenceServer:
                 enable_graph=self.enable_graph,
                 attn_backend=self.attn_backend,
                 use_mla=self.use_mla,
+                vocab_parallel=self.vocab_parallel,
                 skip_load=self.skip_load,
                 weight_load_mode=self.weight_load_mode,
                 kv_transfer_config=self.kv_transfer_config,
@@ -799,6 +802,7 @@ def main():
         enable_graph=cfg.enable_graph,
         attn_backend=cfg.attn,
         use_mla=cfg.use_mla,
+        vocab_parallel=cfg.vocab_parallel,
         skip_load=cfg.skip_load,
         weight_load_mode=cfg.weight_load_mode,
         ignore_eos=cfg.ignore_eos,

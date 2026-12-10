@@ -1,4 +1,6 @@
 #include "deepseek_v2_for_causal_lm.hpp"
+
+#include "../../layers/linear/parallel_lm_head.hpp"
 #include "../../layers/rotary_embedding/rope.hpp"
 #include "runtime/runtime.hpp"
 #include <exception>
@@ -19,6 +21,9 @@ DeepseekV2Model::DeepseekV2Model(infinilm::runtime::Runtime &runtime,
                                  const layers::moe::EPConfig &ep_config,
                                  bool use_mla) {
     models::validate_runtime_construction(model_config, runtime, rank_info);
+    // Opt-in runtime flag from the engine (vLLM-style parallel vocabulary).
+    const bool vocab_parallel = model_config->get_or<bool>("vocab_parallel", false);
+    const auto tp_size = static_cast<size_t>(rank_info.tp_size);
     try {
         const auto &dtype{model_config->get_dtype()};
         const size_t vocab_size = model_config->get<size_t>("vocab_size");
@@ -26,7 +31,13 @@ DeepseekV2Model::DeepseekV2Model(infinilm::runtime::Runtime &runtime,
         const size_t num_hidden_layers = model_config->get<size_t>("num_hidden_layers");
         const double rms_norm_eps = model_config->get<double>("rms_norm_eps");
 
-        embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<std::remove_reference_t<decltype(*embed_tokens_)>>(runtime, vocab_size, hidden_size, std::nullopt, dtype));
+        if (vocab_parallel && tp_size > 1) {
+            embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<std::remove_reference_t<decltype(*embed_tokens_)>>(
+                                                                 runtime, infinilm::layers::padded_vocab_size_for_tp(vocab_size, tp_size), hidden_size, dtype,
+                                                                 static_cast<size_t>(rank_info.tp_rank), tp_size, infinilm::layers::kVocabPaddingSize, rank_info.comm));
+        } else {
+            embed_tokens_ = this->bind_child("embed_tokens", std::make_shared<std::remove_reference_t<decltype(*embed_tokens_)>>(runtime, vocab_size, hidden_size, std::nullopt, dtype));
+        }
         layers_.reserve(num_hidden_layers);
         for (size_t i = 0; i < num_hidden_layers; ++i) {
             layers_.push_back(std::make_shared<DeepseekV2DecoderLayer>(
@@ -66,13 +77,22 @@ DeepseekV2ForCausalLM::DeepseekV2ForCausalLM(infinilm::runtime::Runtime &runtime
                                              bool use_mla)
     : use_mla_(use_mla) {
     models::validate_runtime_construction(model_config, runtime, rank_info);
+    // Opt-in runtime flag from the engine (vLLM-style parallel vocabulary).
+    const bool vocab_parallel = model_config->get_or<bool>("vocab_parallel", false);
+    vocab_padded_ = vocab_parallel && rank_info.tp_size > 1;
     try {
         model_config_ = model_config;
         const auto &dtype{model_config->get_dtype()};
         const size_t hidden_size = model_config->get<size_t>("hidden_size");
         const size_t vocab_size = model_config->get<size_t>("vocab_size");
         model_ = this->bind_child("model", std::make_shared<std::remove_reference_t<decltype(*model_)>>(runtime, model_config, rank_info, attention_backend, ep_config, use_mla));
-        lm_head_ = this->bind_child("lm_head", std::make_shared<std::remove_reference_t<decltype(*lm_head_)>>(runtime, hidden_size, vocab_size, false, dtype));
+        if (vocab_padded_) {
+            lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ParallelLMHead>(
+                                                       runtime, hidden_size, infinilm::layers::padded_vocab_size_for_tp(vocab_size, rank_info.tp_size), false, dtype, std::nullopt,
+                                                       static_cast<size_t>(rank_info.tp_rank), static_cast<size_t>(rank_info.tp_size), rank_info.comm));
+        } else {
+            lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype));
+        }
     } catch (...) {
         try {
             runtime.syncStream();
@@ -87,6 +107,14 @@ infinilm::InfinilmModel::Output DeepseekV2ForCausalLM::forward(
     runtime.assertOwnerThread();
     auto hidden_states = model_->forward(input, forward_context);
     auto logits = lm_head_->forward(runtime, hidden_states);
+    // ParallelLMHead all-gathers padded vocab slices; narrow back to the real
+    // vocabulary so sampling never sees padding rows.
+    if (vocab_padded_) {
+        const size_t vocab_size = model_config_->get<size_t>("vocab_size");
+        if (logits->shape().back() > vocab_size) {
+            logits = logits->narrow({{static_cast<int>(logits->shape().size()) - 1, 0, static_cast<infinilm::runtime::Size>(vocab_size)}});
+        }
+    }
     return {logits};
 }
 
