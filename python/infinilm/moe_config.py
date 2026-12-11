@@ -73,7 +73,9 @@ def configure_moe_ep_backend(
         return "disabled", 1
 
     if ep is None:
-        ep = tp
+        # Default EP world covers every attention replica: with DP attention
+        # each of the TP*DP ranks hosts a disjoint expert shard.
+        ep = tp * max(dp, 1)
     if ep < 1:
         raise ValueError("--ep must be greater than 0")
 
@@ -90,16 +92,21 @@ def configure_moe_ep_backend(
     if backend not in MOE_EP_BACKENDS:
         raise ValueError(f"Unsupported --moe-ep-backend: {backend}")
 
-    if dp != 1 and backend != "disabled":
+    wide_ep = ep != tp
+    if wide_ep and ep != tp * max(dp, 1):
         raise NotImplementedError(
-            "InfiniLM currently has only a TP communication group. "
-            "True DP>1 MoE EP needs DP rank/group support before selecting "
-            f"{backend}."
+            "Wide-EP requires EP size to equal TP * DP (one EP rank per "
+            f"attention replica): got EP={ep}, TP={tp}, DP={dp}."
         )
-    if backend != "disabled" and ep != tp:
+    if not wide_ep and dp != 1 and backend != "disabled":
         raise NotImplementedError(
-            "InfiniLM MoE EP currently reuses the TP communication group, "
-            f"so EP size must equal TP size. Got EP={ep}, TP={tp}."
+            "DP attention requires the wide-EP topology (EP = TP * DP). "
+            f"Got EP={ep}, TP={tp}, DP={dp}."
+        )
+    if backend == "local_allreduce" and wide_ep:
+        raise NotImplementedError(
+            "local_allreduce reuses the TP communication group and cannot "
+            "span multiple DP groups; use allgather_reducescatter for wide-EP."
         )
 
     return backend, ep

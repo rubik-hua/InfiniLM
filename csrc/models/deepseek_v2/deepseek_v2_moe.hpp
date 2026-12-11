@@ -6,6 +6,7 @@
 #include "../../layers/mlp/mlp.hpp"
 #include "../../layers/moe/legacy/moe_mlp.hpp"
 #include "../../weights/weights.hpp"
+#include <infiniccl/infiniccl.h>
 #include "runtime/device.hpp"
 #include "runtime/tensor.hpp"
 #include <infiniccl/infiniccl.h>
@@ -52,6 +53,18 @@ protected:
                                                   const infinilm::runtime::Tensor &top_k_index,
                                                   const infinilm::runtime::Tensor &top_k_weights) const;
 
+public:
+    // Debug access for numerics probes.
+    infinilm::runtime::Tensor gate_weight(size_t i) const { return gate_weights_.at(i); }
+
+    // Wide-EP: remap global expert routes into this rank's local slice.
+    // Out-of-slice routes become id -1 with weight 0 (kernel skips them).
+    void remap_routes_to_local(infinilm::runtime::Runtime &runtime,
+                               const infinilm::runtime::Tensor &top_k_index,
+                               const infinilm::runtime::Tensor &top_k_weights,
+                               infinilm::runtime::Tensor &local_ids,
+                               infinilm::runtime::Tensor &local_weights) const;
+
     std::vector<std::shared_ptr<DeepseekV2ExpertMLP>> experts_;
     std::vector<infinilm::runtime::Tensor> gate_weights_;
     std::vector<infinilm::runtime::Tensor> up_weights_;
@@ -59,6 +72,14 @@ protected:
     size_t hidden_size_{0};
     size_t moe_intermediate_size_{0};
     size_t local_moe_intermediate_size_{0};
+    // Wide-EP: global expert range this rank computes (== all experts for
+    // TP-only replication).
+    size_t local_expert_start_{0};
+    size_t local_num_experts_{0};
+    bool wide_ep_{false};
+    infinicclComm_t ep_communicator_{nullptr};
+    size_t ep_size_{1};
+    size_t ep_rank_{0};
     size_t num_experts_per_tok_{0};
     size_t num_experts_{0};
     size_t tp_size_{1};

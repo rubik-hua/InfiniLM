@@ -129,6 +129,8 @@ class InferenceServer:
         master_port: int = 29500,
         moe_ep_backend: str = "disabled",
         moe_ep_size: int = 1,
+        dp_size: int = 1,
+        dp_rank: int = 0,
         cache_type: str = "paged",
         max_tokens: int = 4096,
         max_batch_size: int = 16,
@@ -193,6 +195,8 @@ class InferenceServer:
         self.master_port = master_port
         self.moe_ep_backend = moe_ep_backend
         self.moe_ep_size = moe_ep_size
+        self.dp_size = dp_size
+        self.dp_rank = dp_rank
         self.cache_type = cache_type
         self.max_tokens = max_tokens
         self.max_batch_size = max_batch_size
@@ -247,6 +251,8 @@ class InferenceServer:
                 master_port=self.master_port,
                 moe_ep_backend=self.moe_ep_backend,
                 moe_ep_size=self.moe_ep_size,
+                dp_size=self.dp_size,
+                dp_rank=self.dp_rank,
                 cache_type=self.cache_type,
                 max_batch_size=self.max_batch_size,
                 max_tokens=self.max_tokens,
@@ -785,6 +791,8 @@ def main():
         master_port=cfg.master_port,
         moe_ep_backend=moe_ep_backend,
         moe_ep_size=ep,
+        dp_size=cfg.dp,
+        dp_rank=cfg.dp_rank,
         cache_type="paged" if cfg.enable_paged_attn else "static",
         max_tokens=cfg.max_new_tokens,
         max_batch_size=cfg.max_batch_size,

@@ -561,7 +561,9 @@ void RankWorker::thread_loop() {
             // Construction EP configuration uses this worker's owned values.
             const auto construction_ep = layers::moe::make_ep_config(infinilm_config_->moe_ep_backend,
                                                                      infinilm_config_->moe_ep_size,
-                                                                     rank_info_.tp_size, rank_info_.tp_rank);
+                                                                     rank_info_.tp_size, rank_info_.tp_rank,
+                                                                     static_cast<size_t>(rank_info_.ep_size),
+                                                                     static_cast<size_t>(rank_info_.ep_rank));
             model_ = InfinilmModelFactory::createModel(
                 model_config_, *runtime_, rank_info_, attention_backend_, construction_ep,
                 pending_cache_config_ != nullptr ? pending_cache_config_.get() : nullptr,

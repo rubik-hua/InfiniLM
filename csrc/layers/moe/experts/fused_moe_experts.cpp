@@ -27,8 +27,8 @@ FusedMoeExperts::FusedMoeExperts(infinilm::runtime::Runtime &runtime,
     if (rank_info.device != runtime.device() || rank_info.tp_size <= 0 || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
         || rank_info.pp_size <= 0 || rank_info.pp_stage < 0 || rank_info.pp_stage >= rank_info.pp_size
         || rank_info.world_size <= 0 || rank_info.world_rank < 0 || rank_info.world_rank >= rank_info.world_size
-        || static_cast<int64_t>(rank_info.world_size) != static_cast<int64_t>(rank_info.tp_size) * rank_info.pp_size
-        || static_cast<int64_t>(rank_info.world_rank) != static_cast<int64_t>(rank_info.pp_stage) * rank_info.tp_size + rank_info.tp_rank
+        || static_cast<int64_t>(rank_info.world_size) != static_cast<int64_t>(rank_info.tp_size) * rank_info.pp_size * rank_info.dp_size
+        || static_cast<int64_t>(rank_info.world_rank) != (static_cast<int64_t>(rank_info.pp_stage) * rank_info.dp_size + rank_info.dp_rank) * rank_info.tp_size + rank_info.tp_rank
         || (rank_info.tp_size > 1 && !rank_info.comm) || (rank_info.pp_size > 1 && !rank_info.world_comm)) {
         throw std::invalid_argument("FusedMoeExperts construction rank topology is invalid");
     }
@@ -43,7 +43,13 @@ FusedMoeExperts::FusedMoeExperts(infinilm::runtime::Runtime &runtime,
     const auto dtype = model_config->get_dtype();
     const size_t tp_rank = static_cast<size_t>(rank_info.tp_rank), tp_size = static_cast<size_t>(rank_info.tp_size);
     const bool ep_enabled = ep_config.backend != EPBackend::Disabled;
-    if (ep_enabled && (ep_config.ep_size != tp_size || ep_config.ep_rank != tp_rank)) {
+    const bool wide_ep = static_cast<size_t>(rank_info.ep_size) != tp_size;
+    if (ep_enabled && wide_ep
+        && (ep_config.ep_size != static_cast<size_t>(rank_info.ep_size)
+            || ep_config.ep_rank != static_cast<size_t>(rank_info.ep_rank))) {
+        throw std::invalid_argument("Wide-EP size/rank must match the topology EP world");
+    }
+    if (ep_enabled && !wide_ep && (ep_config.ep_size != tp_size || ep_config.ep_rank != tp_rank)) {
         throw std::invalid_argument("MoE EP size/rank must match its existing TP communication group");
     }
     if (ep_config.backend != EPBackend::Disabled && ep_config.backend != EPBackend::AllGatherReduceScatter

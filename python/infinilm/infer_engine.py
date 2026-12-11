@@ -344,6 +344,8 @@ class InferEngine(_infinilm.InferEngine):
         random_values=None,
         sampling_rows=None,
         nsa_owner_snapshot=None,
+        dp_active=None,
+        dp_global_tokens=None,
     ):
         def unwrap_tensor(tensor):
             return (
@@ -405,6 +407,8 @@ class InferEngine(_infinilm.InferEngine):
             random_values=random_values,
             sampling_rows=sampling_rows,
             nsa_owner_snapshot=nsa_owner_snapshot,
+            dp_active=int(dp_active) if dp_active is not None else 1,
+            dp_global_tokens=int(dp_global_tokens) if dp_global_tokens is not None else 0,
         )
 
     def forward(
@@ -433,6 +437,8 @@ class InferEngine(_infinilm.InferEngine):
         random_values=None,
         sampling_rows=None,
         nsa_owner_snapshot=None,
+        dp_active=None,
+        dp_global_tokens=None,
     ):
         try:
             # TODO: Remove `_underlying` and simplify the corresponding code.

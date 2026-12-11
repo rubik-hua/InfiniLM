@@ -23,10 +23,15 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
     if (rank_info.device != runtime.device() || rank_info.tp_size <= 0 || rank_info.tp_rank < 0 || rank_info.tp_rank >= rank_info.tp_size
         || rank_info.pp_size <= 0 || rank_info.pp_stage < 0 || rank_info.pp_stage >= rank_info.pp_size
         || rank_info.world_size <= 0 || rank_info.world_rank < 0 || rank_info.world_rank >= rank_info.world_size
-        || static_cast<int64_t>(rank_info.world_size) != static_cast<int64_t>(rank_info.tp_size) * rank_info.pp_size
-        || static_cast<int64_t>(rank_info.world_rank) != static_cast<int64_t>(rank_info.pp_stage) * rank_info.tp_size + rank_info.tp_rank
+        || static_cast<int64_t>(rank_info.world_size) != static_cast<int64_t>(rank_info.tp_size) * rank_info.pp_size * rank_info.dp_size
+        || static_cast<int64_t>(rank_info.world_rank) != (static_cast<int64_t>(rank_info.pp_stage) * rank_info.dp_size + rank_info.dp_rank) * rank_info.tp_size + rank_info.tp_rank
         || (rank_info.tp_size > 1 && !rank_info.comm) || (rank_info.pp_size > 1 && !rank_info.world_comm)) {
         throw std::invalid_argument("FusedMoE construction rank topology is invalid");
+    }
+    const bool wide_ep = static_cast<size_t>(rank_info.ep_size) != static_cast<size_t>(rank_info.tp_size);
+    if (wide_ep && (static_cast<int64_t>(rank_info.ep_size) != static_cast<int64_t>(rank_info.tp_size) * rank_info.dp_size
+        || static_cast<int64_t>(rank_info.ep_rank) != (static_cast<int64_t>(rank_info.pp_stage) * rank_info.dp_size + rank_info.dp_rank) * rank_info.tp_size + rank_info.tp_rank)) {
+        throw std::invalid_argument("FusedMoE construction wide-EP identity is inconsistent with the topology");
     }
     for (const char *key : {"num_experts", "hidden_size", "moe_intermediate_size"}) {
         if (model_config->get<int64_t>(key) <= 0) {
@@ -36,10 +41,15 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
     if (model_config->get_or<int64_t>("moe_align_block_size", 16) <= 0) {
         throw std::invalid_argument("FusedMoE requires positive moe_align_block_size");
     }
-    if (ep_config.backend != EPBackend::Disabled
+    if (ep_config.backend != EPBackend::Disabled && !wide_ep
         && (ep_config.ep_size != static_cast<size_t>(rank_info.tp_size)
             || ep_config.ep_rank != static_cast<size_t>(rank_info.tp_rank))) {
         throw std::invalid_argument("MoE EP size/rank must match its existing TP communication group");
+    }
+    if (ep_config.backend != EPBackend::Disabled && wide_ep
+        && (ep_config.ep_size != static_cast<size_t>(rank_info.ep_size)
+            || ep_config.ep_rank != static_cast<size_t>(rank_info.ep_rank))) {
+        throw std::invalid_argument("Wide-EP size/rank must match the topology EP world");
     }
     try {
 

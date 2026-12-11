@@ -25,6 +25,10 @@ inline void bind_dist_config(py::module &m) {
                        "Pipeline parallel size")
         .def_readwrite("pp_stage", &DistConfig::pp_stage,
                        "Pipeline parallel stage index for this engine")
+        .def_readwrite("dp_size", &DistConfig::dp_size,
+                       "Wide-EP: number of independent attention replica groups (EP = DP x TP)")
+        .def_readwrite("dp_rank", &DistConfig::dp_rank,
+                       "Index of the DP group this process belongs to")
         .def_readwrite("master_addr", &DistConfig::master_addr,
                        "Address used to bootstrap distributed communication")
         .def_readwrite("master_port", &DistConfig::master_port,
@@ -199,26 +203,27 @@ inline void bind_infer_engine(py::module &m) {
                          std::optional<infinilm::runtime::Tensor> target_hidden_states,
                          bool sample_all_positions,
                          py::kwargs kwargs) {
-                InferEngine::Input input{
-                    std::move(input_ids),
-                    std::move(position_ids),
-                    std::move(past_sequence_lengths),
-                    std::move(total_sequence_lengths),
-                    std::move(input_offsets),
-                    std::move(cu_seqlens),
-                    std::move(block_tables),
-                    std::move(slot_mapping),
-                    std::move(mamba_init_state_indices),
-                    std::move(mamba_final_state_indices),
-                    std::move(pixel_values),
-                    std::move(image_bound),
-                    std::move(tgt_sizes),
-                    std::move(image_grid_thw),
-                    std::move(image_req_ids),
-                    std::move(visual_token_ranges),
-                    std::move(target_hidden_states),
-                    sample_all_positions,
-                };
+                InferEngine::Input input{};
+                input.dp_active = 1;
+                input.dp_global_tokens = 0;
+                input.input_ids = std::move(input_ids);
+                input.position_ids = std::move(position_ids);
+                input.past_sequence_lengths = std::move(past_sequence_lengths);
+                input.total_sequence_lengths = std::move(total_sequence_lengths);
+                input.input_offsets = std::move(input_offsets);
+                input.cu_seqlens = std::move(cu_seqlens);
+                input.block_tables = std::move(block_tables);
+                input.slot_mapping = std::move(slot_mapping);
+                input.mamba_init_state_indices = std::move(mamba_init_state_indices);
+                input.mamba_final_state_indices = std::move(mamba_final_state_indices);
+                input.pixel_values = std::move(pixel_values);
+                input.image_bound = std::move(image_bound);
+                input.tgt_sizes = std::move(tgt_sizes);
+                input.image_grid_thw = std::move(image_grid_thw);
+                input.image_req_ids = std::move(image_req_ids);
+                input.visual_token_ranges = std::move(visual_token_ranges);
+                input.target_hidden_states = std::move(target_hidden_states);
+                input.sample_all_positions = sample_all_positions;
 
                 // Explicit defaults
                 input.temperature = 1.0f;
@@ -233,6 +238,8 @@ inline void bind_infer_engine(py::module &m) {
                     "random_values",
                     "sampling_rows",
                     "nsa_owner_snapshot",
+                    "dp_active",
+                    "dp_global_tokens",
                 };
 
                 for (auto &item : kwargs) {
@@ -243,7 +250,11 @@ inline void bind_infer_engine(py::module &m) {
                             "InferEngine.Input got an unexpected keyword argument '" + key + "'");
                     }
 
-                    if (key == "temperature") {
+                    if (key == "dp_active") {
+                        input.dp_active = py::cast<int>(item.second);
+                    } else if (key == "dp_global_tokens") {
+                        input.dp_global_tokens = py::cast<int>(item.second);
+                    } else if (key == "temperature") {
                         input.temperature = py::cast<float>(item.second);
                     } else if (key == "top_p") {
                         input.top_p = py::cast<float>(item.second);

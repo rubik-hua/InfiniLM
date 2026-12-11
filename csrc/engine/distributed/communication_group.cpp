@@ -215,9 +215,10 @@ void initializeCommunicators(infinilm::runtime::Device::Type device_type,
                              int world_size,
                              const infinicclUniqueId &unique_id,
                              int rank_offset,
-                             std::vector<infinicclComm_t> &communicators) {
+                             std::vector<infinicclComm_t> &communicators,
+                             size_t result_offset = 0) {
     const size_t local_size = device_ids.size();
-    if (communicators.size() != local_size) {
+    if (communicators.size() < result_offset + local_size) {
         throw std::logic_error("communicator and device counts do not match");
     }
 
@@ -246,7 +247,7 @@ void initializeCommunicators(infinilm::runtime::Device::Type device_type,
                         std::_Exit(86);
                     }
                     if (infinicclCommInitRank(
-                            &communicators[local_rank],
+                            &communicators[result_offset + local_rank],
                             world_size,
                             unique_id,
                             rank_offset + static_cast<int>(local_rank))
@@ -438,11 +439,34 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                                        infinilm::runtime::Device::Type device_type)
     : dist_config_(dist_config),
       device_type_(device_type),
-      topology_(dist_config.tp_device_ids.size(), dist_config.pp_size, dist_config.pp_stage),
+      topology_(std::in_place, dist_config.tp_device_ids.size(), dist_config.pp_size,
+                dist_config.pp_stage, dist_config.dp_size, dist_config.dp_rank),
+      simulation_group_tp_(0),
       communicators_(dist_config.tp_device_ids.size(), nullptr),
-      world_communicators_(dist_config.tp_device_ids.size(), nullptr) {
-    const size_t tp_size = static_cast<size_t>(topology_.tp_size());
-
+      world_communicators_(dist_config.tp_device_ids.size(), nullptr),
+      ep_communicators_(dist_config.tp_device_ids.size(), nullptr) {
+    // Single-process multi-DP simulation: the device list spans dp_size TP
+    // groups (device count == dp_size * group_tp) and dp_rank selects nothing
+    // locally - every local rank belongs to group device_id / group_tp.
+    if (dist_config.dp_size > 1
+        && dist_config.tp_device_ids.size() % static_cast<size_t>(dist_config.dp_size) == 0
+        && dist_config.tp_device_ids.size() > static_cast<size_t>(dist_config.dp_size)) {
+        simulation_group_tp_ = static_cast<int>(dist_config.tp_device_ids.size())
+                               / dist_config.dp_size;
+    }
+    size_t tp_size = static_cast<size_t>(topology_->tp_size());
+    if (simulation_group_tp_ > 0) {
+        // Rebuild the topology around per-group TP: tp_size becomes group_tp.
+        topology_.emplace(static_cast<size_t>(simulation_group_tp_), dist_config.pp_size,
+                          dist_config.pp_stage, dist_config.dp_size, dist_config.dp_rank);
+        tp_size = static_cast<size_t>(simulation_group_tp_);
+    }
+    if (topology_->dp_size() < 1) {
+        throw std::invalid_argument("data parallel size must be at least 1");
+    }
+    if (dist_config.dp_rank < 0 || dist_config.dp_rank >= topology_->dp_size()) {
+        throw std::invalid_argument("data parallel rank is outside [0, dp_size)");
+    }
     if (!backendEnabled(device_type_, infini::rt::AllDeviceTypes{})) {
         throw std::invalid_argument("communication device backend is not enabled in InfiniRT");
     }
@@ -467,6 +491,7 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
     }
 
     try {
+        infinicclUniqueId unique_id{};
         if (tp_size > 1) {
             const bool use_single_node_init_all = device_type_ == infinilm::runtime::Device::Type::kCambricon;
             if (use_single_node_init_all) {
@@ -481,8 +506,28 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                 } catch (...) {
                     std::_Exit(86);
                 }
+            } else if (simulation_group_tp_ > 0) {
+                // One communicator per DP group, groups built back-to-back.
+                const size_t groups = dist_config_.tp_device_ids.size()
+                                      / static_cast<size_t>(simulation_group_tp_);
+                for (size_t g = 0; g < groups; ++g) {
+                    infinicclUniqueId group_id{};
+                    checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&group_id));
+                    std::vector<int> group_devices(
+                        dist_config_.tp_device_ids.begin()
+                            + static_cast<long>(g * simulation_group_tp_),
+                        dist_config_.tp_device_ids.begin()
+                            + static_cast<long>((g + 1) * simulation_group_tp_));
+                    initializeCommunicators(
+                        device_type_,
+                        group_devices,
+                        simulation_group_tp_,
+                        group_id,
+                        0,
+                        communicators_,
+                        g * static_cast<size_t>(simulation_group_tp_));
+                }
             } else {
-                infinicclUniqueId unique_id{};
                 checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&unique_id));
                 initializeCommunicators(
                     device_type_,
@@ -496,6 +541,70 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                 "Intra-node TP communicator established: node_rank={}, local_ranks={}",
                 dist_config_.pp_stage,
                 tp_size);
+        }
+
+        // Wide-EP communicator: spans dp_size * tp_size ranks. When dp_size
+        // is 1 this is redundant with the TP group and stays null (dispatchers
+        // keep using rank_info.comm). Single-machine multi-DP simulation and
+        // true multi-node share this path: same world, same rank math; only
+        // the rendezvous differs (intra-node unique_id vs TCP broadcast).
+        const int ep_world = topology_->ep_size();
+        if (ep_world > tp_size) {
+            if (dist_config_.dp_size > 1 && dist_config_.pp_size > 1) {
+                throw std::invalid_argument(
+                    "wide-EP with pipeline parallelism is not supported");
+            }
+            const bool single_process_simulation =
+                dist_config_.tp_device_ids.size() == static_cast<size_t>(ep_world)
+                && dist_config_.pp_size == 1
+                && dist_config_.master_addr == "127.0.0.1";
+            spdlog::info(
+                "Wide-EP branch selection: devices={}, ep_world={}, pp={}, master={}, simulation={}",
+                dist_config_.tp_device_ids.size(), ep_world, dist_config_.pp_size,
+                dist_config_.master_addr, single_process_simulation);
+            if (single_process_simulation) {
+                // Every EP rank is a local GPU held by this one process
+                // (single-process simulation): one fresh unique_id spans all
+                // devices; device i joins as ep_rank i.
+                infinicclUniqueId ep_sim_id{};
+                checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&ep_sim_id));
+                initializeCommunicators(
+                    device_type_,
+                    dist_config_.tp_device_ids,
+                    ep_world,
+                    ep_sim_id,
+                    0,
+                    ep_communicators_);
+            } else {
+                // True multi-node: coordinator (dp_rank 0) broadcasts the EP
+                // unique_id over TCP; participants join with their global
+                // EP rank [pp][dp][tp].
+                infinicclUniqueId ep_unique_id{};
+                if (dist_config_.dp_rank == 0 && dist_config_.pp_stage == 0) {
+                    checkInfiniccl("infinicclGetUniqueId", infinicclGetUniqueId(&ep_unique_id));
+                }
+                broadcast_rendezvous_payload(
+                    TcpRendezvousConfig{
+                        dist_config_.master_addr,
+                        dist_config_.master_port,
+                        topology_->dp_size(),
+                        dist_config_.dp_rank,
+                    },
+                    &ep_unique_id,
+                    sizeof(ep_unique_id));
+                initializeCommunicators(
+                    device_type_,
+                    dist_config_.tp_device_ids,
+                    ep_world,
+                    ep_unique_id,
+                    topology_->ep_rank(0),
+                    ep_communicators_);
+            }
+            spdlog::info(
+                "Wide-EP communicator established: dp_size={}, dp_rank={}, ep_world={}",
+                dist_config_.dp_size,
+                dist_config_.dp_rank,
+                ep_world);
         }
 
         if (dist_config_.pp_size > 1) {
@@ -513,14 +622,14 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config,
                 &unique_id,
                 sizeof(unique_id));
 
-            const int local_tp_size = topology_.tp_size();
-            const int pp_world_size = topology_.world_size();
+            const int local_tp_size = topology_->tp_size();
+            const int pp_world_size = topology_->world_size();
             initializeCommunicators(
                 device_type_,
                 dist_config_.tp_device_ids,
                 pp_world_size,
                 unique_id,
-                topology_.world_rank(0),
+                topology_->world_rank(0),
                 world_communicators_);
             spdlog::info(
                 "Global InfiniCCL communicator established: role={}, node_rank={}, nodes={}, local_tp_ranks={}, world_size={}",
@@ -544,25 +653,58 @@ const DistConfig &CommunicationGroup::get_dist_config() const {
 }
 
 RankInfo CommunicationGroup::get_rank_info(int rank) const {
-    const int world_rank = topology_.world_rank(rank);
+    if (simulation_group_tp_ > 0) {
+        // Simulation layout: worker rank hosts device rank; its TP group is
+        // rank / group_tp and tp_rank is rank % group_tp.
+        const int tp_rank = rank % simulation_group_tp_;
+        const int dp_rank = rank / simulation_group_tp_;
+        RankInfo info(infinilm::runtime::Device(device_type_, dist_config_.tp_device_ids[rank]));
+        info.tp_size = simulation_group_tp_;
+        info.tp_rank = tp_rank;
+        info.comm = communicators_[rank];
+        info.pp_size = topology_->pp_size();
+        info.pp_stage = topology_->pp_stage();
+        info.world_size = topology_->world_size();
+        info.world_rank = (topology_->pp_stage() * topology_->dp_size() + dp_rank)
+                              * simulation_group_tp_
+                          + tp_rank;
+        info.world_comm = world_communicators_[rank];
+        info.ep_size = topology_->ep_size();
+        info.ep_rank = rank;
+        info.dp_size = topology_->dp_size();
+        info.dp_rank = dp_rank;
+        info.ep_comm = ep_communicators_[rank];
+        return info;
+    }
+    const int world_rank = topology_->world_rank(rank);
 
     RankInfo info(infinilm::runtime::Device(device_type_, dist_config_.tp_device_ids[rank]));
-    info.tp_size = topology_.tp_size();
+    info.tp_size = topology_->tp_size();
     info.tp_rank = rank;
     info.comm = communicators_[rank];
-    info.pp_size = topology_.pp_size();
-    info.pp_stage = topology_.pp_stage();
-    info.world_size = topology_.world_size();
+    info.pp_size = topology_->pp_size();
+    info.pp_stage = topology_->pp_stage();
+    info.world_size = topology_->world_size();
     info.world_rank = world_rank;
     info.world_comm = world_communicators_[rank];
+    info.ep_size = topology_->ep_size();
+    info.ep_rank = topology_->ep_rank(rank);
+    info.dp_size = topology_->dp_size();
+    info.dp_rank = topology_->dp_rank();
+    info.ep_comm = ep_communicators_[rank];
     return info;
 }
 
 int CommunicationGroup::tp_size() const {
-    return topology_.tp_size();
+    return topology_->tp_size();
+}
+
+int CommunicationGroup::local_rank_count() const {
+    return static_cast<int>(dist_config_.tp_device_ids.size());
 }
 
 CommunicationGroup::~CommunicationGroup() {
+    destroyCommunicators(device_type_, dist_config_.tp_device_ids, ep_communicators_);
     destroyCommunicators(device_type_, dist_config_.tp_device_ids, world_communicators_);
     destroyCommunicators(device_type_, dist_config_.tp_device_ids, communicators_);
 }

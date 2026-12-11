@@ -16,6 +16,14 @@ struct DistConfig {
     int pp_size{1};
     // Inter-node pipeline parallelism stage number of current node
     int pp_stage{0};
+
+    // Data-parallel attention size: number of independent attention replica
+    // groups inside the global EP world (wide-EP topology: EP = DP x TP).
+    // Single-machine simulation: dp_size=2 with tp=4 means 8 GPUs play
+    // "2 nodes of 4", each DP group holding its own attention/KV replica.
+    int dp_size{1};
+    // Index of the DP group this process belongs to, in [0, dp_size).
+    int dp_rank{0};
     // Address used to bootstrap distributed communication.
     std::string master_addr{"127.0.0.1"};
     int master_port{29500};

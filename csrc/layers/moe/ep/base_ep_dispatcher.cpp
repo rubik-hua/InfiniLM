@@ -18,13 +18,25 @@ BaseEPDispatcher::BaseEPDispatcher(EPConfig ep_config, size_t num_experts,
         || config_.ep_size == 0 || config_.ep_rank >= config_.ep_size || num_experts == 0) {
         throw std::invalid_argument("MoE EP requires valid rank topology and experts");
     }
-    if (config_.ep_size != static_cast<size_t>(rank_info.tp_size) || config_.ep_rank != static_cast<size_t>(rank_info.tp_rank)) {
+    const bool wide_ep = static_cast<size_t>(rank_info.ep_size) != static_cast<size_t>(rank_info.tp_size);
+    if (wide_ep) {
+        // Wide-EP: identity comes from the [pp][dp][tp] topology and the
+        // communicator is the EP group spanning dp_size * tp_size ranks.
+        if (config_.ep_size != static_cast<size_t>(rank_info.ep_size)
+            || config_.ep_rank != static_cast<size_t>(rank_info.ep_rank)) {
+            throw std::runtime_error(
+                "Wide-EP dispatcher identity must match the topology EP world");
+        }
+        if (rank_info.ep_comm == nullptr) {
+            throw std::runtime_error("Wide-EP requires the EP communicator when ep_size > tp_size");
+        }
+    } else if (config_.ep_size != static_cast<size_t>(rank_info.tp_size) || config_.ep_rank != static_cast<size_t>(rank_info.tp_rank)) {
         throw std::runtime_error(
             "MoE EP currently reuses the tensor parallel communication group, "
             "so EP size/rank must match TP size/rank");
     }
     if (config_.ep_size > 1) {
-        communicator_ = rank_info.comm;
+        communicator_ = wide_ep ? rank_info.ep_comm : rank_info.comm;
         if (communicator_ == nullptr) {
             throw std::runtime_error("MoE EP requires a valid communication group when ep_size > 1");
         }

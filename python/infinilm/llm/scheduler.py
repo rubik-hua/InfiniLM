@@ -196,6 +196,9 @@ class Scheduler:
         nsa_owner_pool_epoch: int | None = None,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        dp_size: int = 1,
+        dp_rank: int = 0,
+        dp_simulate_all_groups: bool = False,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
@@ -204,6 +207,16 @@ class Scheduler:
         self.waiting_queue = janus.Queue()
         self.running_queue = janus.Queue()
         self.max_batch_size = max_batch_size
+        # Wide-EP DP attention: this scheduler holds requests hashing to its
+        # own DP group; rows for other groups park in a holding list until
+        # their group is picked again. dp_size==1 keeps the legacy path.
+        self.dp_size = max(1, int(dp_size))
+        self.dp_rank = int(dp_rank)
+        # Single-process multi-DP simulation: one engine hosts every DP group,
+        # so the hold path is bypassed entirely.
+        self._dp_simulate_all_groups = bool(dp_simulate_all_groups)
+        self._dp_hold_queue: list = []
+        self._dp_hold_index = 0
 
         self.finished_receiving_kv_req_ids: set[str] = set()
         self.failed_receiving_kv_req_ids: set[str] = set()
@@ -338,11 +351,44 @@ class Scheduler:
                     and not request.has_multimodal_inputs,
                 )
                 request._paged_submitted = True
-                try:
-                    self.waiting_queue.sync_q.put_nowait(request)
-                except BaseException:
-                    request._paged_submitted = False
-                    raise
+                if self._dp_route_to_hold(request):
+                    self._dp_hold_queue.append(request)
+                else:
+                    try:
+                        self.waiting_queue.sync_q.put_nowait(request)
+                    except BaseException:
+                        request._paged_submitted = False
+                        raise
+
+    def _dp_group_of(self, request) -> int:
+        """Stable DP-group assignment for a request (wide-EP attention)."""
+        import zlib
+
+        return zlib.crc32(request.request_id.encode()) % self.dp_size
+
+    def _dp_route_to_hold(self, request) -> bool:
+        # Single-process multi-DP simulation runs every DP group in every
+        # step, so nothing may be parked in the hold queue.
+        if self._dp_simulate_all_groups:
+            return False
+        return self.dp_size > 1 and self._dp_group_of(request) != self.dp_rank
+
+    def _dp_release_due_group(self) -> None:
+        """Round-robin: every dp_size rotations, hand one held group's rows
+        into the live queues so each group eventually runs."""
+        if self.dp_size <= 1 or self._dp_simulate_all_groups or not self._dp_hold_queue:
+            return
+        self._dp_hold_index += 1
+        if self._dp_hold_index % self.dp_size != 0:
+            return
+        released = [r for r in self._dp_hold_queue if self._dp_group_of(r) == self.dp_rank]
+        self._dp_hold_queue = [r for r in self._dp_hold_queue if self._dp_group_of(r) != self.dp_rank]
+        for req in released:
+            try:
+                self.waiting_queue.sync_q.put_nowait(req)
+            except BaseException:
+                self._dp_hold_queue.append(req)
+                raise
 
     def _ensure_scheduler_thread(self) -> None:
         """All cache/connector mutations run on one scheduler consumer thread."""
@@ -450,6 +496,7 @@ class Scheduler:
     def schedule(self) -> Optional[SchedulerOutput]:
         """Schedule and return batch of requests to execute."""
         self._ensure_scheduler_thread()
+        self._dp_release_due_group()
         if self._nsa_owner_clock is not None and self._nsa_pending_handoff is not None:
             raise RuntimeError(
                 "NSA previous managed batch must be consumed before another schedule"

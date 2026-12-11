@@ -212,6 +212,28 @@ class LLMEngine:
                 ),
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
+                dp_size=config.dp_size,
+                dp_rank=config.dp_rank,
+                dp_simulate_all_groups=(
+                    # One process hosting the whole EP world (device list spans
+                    # dp*tp GPUs) runs every DP group in every lockstep step.
+                    config.dp_size > 1
+                    and model_engine.distributed_config is not None
+                    and len(model_engine.distributed_config._underlying.tp_device_ids)
+                    == config.dp_size * config.tensor_parallel_size
+                ),
+            )
+            import logging as _lg
+            _lg.getLogger(__name__).info(
+                "[dp-sim] dp_size=%s dp_rank=%s simulate=%s tp_dev=%s",
+                config.dp_size, config.dp_rank, bool(
+                    config.dp_size > 1
+                    and model_engine.distributed_config is not None
+                    and len(model_engine.distributed_config._underlying.tp_device_ids)
+                    == config.dp_size * config.tensor_parallel_size
+                ),
+                list(model_engine.distributed_config._underlying.tp_device_ids)
+                if model_engine.distributed_config is not None else None,
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)
@@ -562,6 +584,8 @@ class LLM:
         master_port: int = 29500,
         moe_ep_backend: str = "disabled",
         moe_ep_size: int = 1,
+        dp_size: int = 1,
+        dp_rank: int = 0,
         cache_type: str = "paged",
         max_batch_size: int = 16,
         max_tokens: int = 4096,
@@ -617,6 +641,8 @@ class LLM:
             master_port=master_port,
             moe_ep_backend=moe_ep_backend,
             moe_ep_size=moe_ep_size,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
             cache_type=cache_type,
             max_batch_size=max_batch_size,
             static_cache_capacity=static_cache_capacity,
@@ -793,6 +819,8 @@ class AsyncLLMEngine:
         master_port: int = 29500,
         moe_ep_backend: str = "disabled",
         moe_ep_size: int = 1,
+        dp_size: int = 1,
+        dp_rank: int = 0,
         cache_type: str = "paged",
         max_batch_size: int = 16,
         max_tokens: int = 512,
@@ -853,6 +881,8 @@ class AsyncLLMEngine:
             master_port=master_port,
             moe_ep_backend=moe_ep_backend,
             moe_ep_size=moe_ep_size,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
             cache_type=cache_type,
             max_batch_size=max_batch_size,
             static_cache_capacity=static_cache_capacity,

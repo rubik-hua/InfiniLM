@@ -46,6 +46,12 @@ class RankWorker {
 
 public:
     struct Input {
+        /// Wide-EP DP attention: 1 when this process hosts the active DP
+        /// group of the step, 0 when this process runs a companion forward
+        /// (empty attention batch, MoE partial only). Always 1 when dp_size==1.
+        int dp_active{1};
+        /// Total real tokens across the EP world for this step (pad anchor).
+        int dp_global_tokens{0};
         /// Token IDs tensor of shape `[batch, seq_len]`.
         std::optional<infinilm::runtime::Tensor> input_ids;
         /// Position IDs tensor of shape `[batch, seq_len]` or `[seq_len]`.

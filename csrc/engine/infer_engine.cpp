@@ -163,7 +163,7 @@ InferEngine::InferEngine(
         nsa_pool_epoch_ = issue_nsa_pool_epoch();
     }
     // Create one RankWorker per rank
-    int local_tp_size = communication_group_.tp_size();
+    int local_tp_size = communication_group_.local_rank_count();
     barrier_ = std::make_unique<RankBarrier>((size_t)local_tp_size);
     workers_.reserve(local_tp_size);
     try {
@@ -290,7 +290,15 @@ void InferEngine::process_weights_after_loading() {
         }
         for (const auto &key : loaded_weight_keys_) {
             if (!expected.count(key)) {
-                unexpected.push_back(key);
+                // Wide-EP expert shards live on one EP rank only: the loader
+                // publishes every global expert under its EP-rank-local name,
+                // so a key absent from every worker simply belongs to another
+                // rank's slice. Named experts are the only keys that can
+                // collide this way; anything else stays unexpected.
+                if (!(key.find(".mlp.experts.") != std::string::npos
+                      && key.find(".weight") != std::string::npos)) {
+                    unexpected.push_back(key);
+                }
             }
         }
         if (!missing.empty() || !unexpected.empty()) {

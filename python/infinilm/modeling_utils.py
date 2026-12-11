@@ -279,6 +279,62 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
     )
 
 
+def _ep_expert_rank_range(dist_config) -> tuple[int, int] | None:
+    """Global-expert index range [start, end) hosted by this engine, or None.
+
+    Wide-EP materializes only the local expert slice per rank. The C++
+    ExpertPlacement assigns contiguous ranges of global//ep_size plus the
+    first (global % ep_size) ranks one extra expert. One engine hosts one DP
+    group of tp_size ranks, covering EP ranks [dp_rank*tp, (dp_rank+1)*tp);
+    its experts are the concatenation of those ranks' slices.
+    """
+    if dist_config is None:
+        return None
+    underlying = getattr(dist_config, "_underlying", dist_config)
+    dp_size = getattr(underlying, "dp_size", 1)
+    dp_rank = getattr(underlying, "dp_rank", 0)
+    devices = list(getattr(underlying, "tp_device_ids", []) or [])
+    tp_size = getattr(underlying, "moe_ep_size", 0) or 0
+    if devices and dp_size > 1 and len(devices) % dp_size == 0:
+        group_tp = len(devices) // dp_size
+        if group_tp != dp_size and len(devices) > group_tp:
+            # Single-process multi-DP simulation: this engine hosts every EP
+            # rank, so no key needs filtering.
+            return None
+        tp_size = group_tp
+    if not tp_size or dp_size <= 1:
+        return None
+    return (dp_rank, dp_rank + 1, tp_size, dp_size * tp_size)
+
+
+def _filter_expert_keys_for_ep(state_dict, dist_config, num_experts):
+    """Drop global expert keys hosted by other engines' EP rank slices."""
+    config = _ep_expert_rank_range(dist_config)
+    if config is None or not num_experts:
+        return state_dict
+    dp_rank_lo, dp_rank_hi, tp_size, ep_size = config
+    per_rank = num_experts // ep_size
+    remainder = num_experts % ep_size
+
+    def rank_range(rank):
+        start = rank * per_rank + min(rank, remainder)
+        return start, start + per_rank + (1 if rank < remainder else 0)
+
+    owned = set()
+    for rank in range(dp_rank_lo * tp_size, dp_rank_hi * tp_size):
+        start, end = rank_range(rank)
+        owned.update(range(start, end))
+
+    filtered = {}
+    pattern = re.compile(r"^(.*\.mlp\.experts\.)(\d+)(\..*)$")
+    for key, tensor in state_dict.items():
+        m = pattern.match(key)
+        if m and int(m.group(2)) not in owned:
+            continue
+        filtered[key] = tensor
+    return filtered
+
+
 def load_model_state_dict_by_file(
     model: InferEngine,
     model_path: str,
@@ -529,6 +585,13 @@ def load_model_state_dict_by_file(
                 for key, tensor in model_param.items()
                 if key in model_key_set
             }
+        if dist_config is not None and getattr(dist_config, "dp_size", 1) > 1:
+            hf_experts = model.hf_config.get("n_routed_experts")
+            if hf_experts is None:
+                hf_experts = (model.hf_config.get("text_config") or {}).get(
+                    "n_routed_experts"
+                )
+            model_param = _filter_expert_keys_for_ep(model_param, dist_config, hf_experts)
         already_loaded_keys.extend(model_param.keys())
         model_param_infini = {}
         for key in model_param:

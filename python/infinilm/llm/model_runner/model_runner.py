@@ -94,13 +94,20 @@ class ModelRunner:
             model_path=config.model_path,
             device=self.device,
             distributed_config=DistConfig(
-                config.tensor_parallel_size,
+                # Single-process multi-DP simulation: one process hosts all
+                # dp_size TP groups, so the device list spans dp*tp GPUs while
+                # topology tp_size stays per-group.
+                tp_device_ids=list(range(config.tensor_parallel_size * config.dp_size))
+                if config.dp_size > 1
+                else config.tensor_parallel_size,
                 moe_ep_backend=config.moe_ep_backend,
                 moe_ep_size=config.moe_ep_size,
                 pp_size=config.pipeline_parallel_size,
                 pp_stage=config.pipeline_parallel_stage,
                 master_addr=config.master_addr,
                 master_port=config.master_port,
+                dp_size=config.dp_size,
+                dp_rank=config.dp_rank,
             ),
             cache_config=cache_config,
             enable_graph_compiling=config.enable_graph,
@@ -299,6 +306,16 @@ class ModelRunner:
             )
             for request in requests
         ]
+        if self.config.dp_size > 1:
+            model_input["dp_active"] = 1
+            ids = model_input["input_ids"]
+            if hasattr(ids, "numel"):
+                model_input["dp_global_tokens"] = int(ids.numel())
+            elif hasattr(ids, "size"):
+                shape = ids.size()
+                model_input["dp_global_tokens"] = int(shape[0] * shape[1]) if isinstance(shape, tuple) and len(shape) > 1 else int(shape[0])
+            else:
+                model_input["dp_global_tokens"] = len(ids)
         model_input["random_values"] = [
             request.next_sampling_random_value() for request in requests
         ]
