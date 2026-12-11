@@ -153,6 +153,28 @@ class LLMEngine:
                 "with inference_server.py --node-rank=N"
             )
 
+        # Wide-EP prechecks (round-2 review, item 11): fail fast at startup
+        # instead of hanging the rendezvous or wedging collectives later.
+        if config.dp_size > 1 and not config.dp_simulate and config.master_addr == "127.0.0.1":
+            # A single process cannot host two DP groups: requests would need
+            # to be posted to both groups but only one scheduler exists.
+            raise ValueError(
+                f"--dp {config.dp_size} without --dp-simulate requires multiple "
+                "nodes (launch with inference_server.py); use --dp-simulate for "
+                "the single-process simulation path"
+            )
+        if config.dp_simulate and str(config.device).lower() == "cambricon":
+            raise ValueError("--dp-simulate is not supported on cambricon (graph capture incompatibility)")
+        if config.moe_ep_size > 1:
+            n_experts = hf_config.get("n_routed_experts")
+            if n_experts is None:
+                n_experts = (hf_config.get("text_config") or {}).get("n_routed_experts")
+            if n_experts is not None and config.moe_ep_size > n_experts:
+                raise ValueError(
+                    f"--moe-ep-size {config.moe_ep_size} exceeds the model's "
+                    f"{n_experts} routed experts; every rank would own an empty slice"
+                )
+
         self.model_runner = ModelRunner(config)
 
         self.device = self.model_runner.device
@@ -243,6 +265,8 @@ class LLMEngine:
                 ),
                 chunked_prefill_size=config.chunked_prefill_size,
                 enable_mixed_batching=config.enable_mixed_batching,
+                dp_size=config.dp_size,
+                dp_rank=config.dp_rank,
             )
             if model_engine.model_type == "videonsa":
                 self.model_runner.bind_nsa_scheduler(self.scheduler)
@@ -690,6 +714,9 @@ class LLM:
         master_port: int = 29500,
         moe_ep_backend: str = "disabled",
         moe_ep_size: int = 1,
+        dp_size: int = 1,
+        dp_rank: int = 0,
+        dp_simulate: bool = False,
         cache_type: str = "paged",
         max_batch_size: int = 16,
         max_tokens: int = 4096,
@@ -745,6 +772,9 @@ class LLM:
             master_port=master_port,
             moe_ep_backend=moe_ep_backend,
             moe_ep_size=moe_ep_size,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
+            dp_simulate=dp_simulate,
             cache_type=cache_type,
             max_batch_size=max_batch_size,
             static_cache_capacity=static_cache_capacity,
@@ -936,6 +966,9 @@ class AsyncLLMEngine:
         master_port: int = 29500,
         moe_ep_backend: str = "disabled",
         moe_ep_size: int = 1,
+        dp_size: int = 1,
+        dp_rank: int = 0,
+        dp_simulate: bool = False,
         cache_type: str = "paged",
         max_batch_size: int = 16,
         max_tokens: int = 512,
@@ -996,6 +1029,9 @@ class AsyncLLMEngine:
             master_port=master_port,
             moe_ep_backend=moe_ep_backend,
             moe_ep_size=moe_ep_size,
+            dp_size=dp_size,
+            dp_rank=dp_rank,
+            dp_simulate=dp_simulate,
             cache_type=cache_type,
             max_batch_size=max_batch_size,
             static_cache_capacity=static_cache_capacity,

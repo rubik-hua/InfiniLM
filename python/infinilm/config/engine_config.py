@@ -51,6 +51,10 @@ class EngineConfig:
     master_port: int = 29500
     moe_ep_backend: str = "disabled"
     moe_ep_size: int = 1
+    # Wide-EP data-parallel attention topology (EP = TP * DP)
+    dp_size: int = 1
+    dp_rank: int = 0
+    dp_simulate: bool = False
     cache_type: str = "paged"  # "paged" or "static"
     max_batch_size: int = 16
     max_tokens: int = 4096

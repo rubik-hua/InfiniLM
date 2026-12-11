@@ -3,6 +3,10 @@
 #include <exception>
 #include <stdexcept>
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
 namespace infinilm::models::deepseek_v2 {
 
 DeepseekV2DecoderLayer::DeepseekV2DecoderLayer(infinilm::runtime::Runtime &runtime,
@@ -51,6 +55,38 @@ DeepseekV2DecoderLayer::DeepseekV2DecoderLayer(infinilm::runtime::Runtime &runti
     }
 }
 
+namespace {
+// Stage profile for one decode step: thread_local ns accumulators, reported by
+// for_causal_lm at step end (INFINILM_STEP_PROFILE=1).
+struct StepProbe {
+    long long ln{0}, attn{0}, pln{0}, moe{0}, wall{0};
+    long long attn_sync{0}, moe_sync{0};
+    int count{0};
+};
+thread_local StepProbe t_probe;
+inline long long now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+} // namespace
+
+extern "C" {
+void deepseek_probe_reset() {
+    t_probe = StepProbe{};
+}
+void deepseek_probe_report() {
+    if (std::getenv("INFINILM_STEP_PROFILE") == nullptr) return;
+    if (t_probe.count == 0) return;
+    std::fprintf(stderr,
+                 "[step-profile] layers=%d ln=%.3f attn=%.3f pln=%.3f moe=%.3f wall=%.3f asyn=%.3f msyn=%.3f ms\n",
+                 t_probe.count, t_probe.ln / 1e6, t_probe.attn / 1e6,
+                 t_probe.pln / 1e6, t_probe.moe / 1e6, t_probe.wall / 1e6,
+                 t_probe.attn_sync / 1e6, t_probe.moe_sync / 1e6);
+    t_probe = StepProbe{};
+}
+}
+
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
 DeepseekV2DecoderLayer::forward(const infinilm::runtime::Tensor &positions,
                                 infinilm::runtime::Tensor &hidden_states,
@@ -58,11 +94,33 @@ DeepseekV2DecoderLayer::forward(const infinilm::runtime::Tensor &positions,
                                 infinilm::global_state::ForwardContext &forward_context) const {
     auto &runtime = forward_context.require_runtime();
     runtime.assertOwnerThread();
+    const bool prof = std::getenv("INFINILM_STEP_PROFILE") != nullptr;
+    const long long t0 = prof ? now_ns() : 0;
     input_layernorm_->forward_inplace(runtime, hidden_states, residual);
+    const long long t1 = prof ? now_ns() : 0;
     hidden_states = std::visit(
         [&](auto &attn_ptr) { return attn_ptr->forward(positions, hidden_states, forward_context); }, *self_attn_);
+    const long long t2 = prof ? now_ns() : 0;
+    const long long t2s = prof ? now_ns() : 0;
+    // probe-sync disabled (A/B)
+    const long long t2e = prof ? now_ns() : 0;
     post_attention_layernorm_->forward_inplace(runtime, hidden_states, residual);
+    const long long t3 = prof ? now_ns() : 0;
     hidden_states = use_moe_ ? moe_mlp_->forward(runtime, hidden_states) : dense_mlp_->forward(runtime, hidden_states);
+    const long long t4 = prof ? now_ns() : 0;
+    const long long t4s = prof ? now_ns() : 0;
+    // probe-sync disabled (A/B)
+    const long long t4e = prof ? now_ns() : 0;
+    if (prof) {
+        t_probe.ln += t1 - t0;
+        t_probe.attn += t2 - t1;
+        t_probe.pln += (t3 - t2) - (t2e - t2s);
+        t_probe.moe += (t4 - t3) - (t4e - t4s);
+        t_probe.attn_sync += t2e - t2s;
+        t_probe.moe_sync += t4e - t4s;
+        t_probe.wall += t4 - t0;
+        ++t_probe.count;
+    }
     return {hidden_states, residual};
 }
 

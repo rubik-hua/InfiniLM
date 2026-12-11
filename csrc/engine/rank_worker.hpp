@@ -47,6 +47,10 @@ class RankWorker {
 
 public:
     struct Input {
+        /// Wide-EP DP attention: 1 when this process hosts the active DP
+        /// group of the step, 0 when this process runs a companion forward
+        /// (empty attention batch, MoE partial only). Always 1 when dp_size==1.
+        /// Total real tokens across the EP world for this step (pad anchor).
         /// Token IDs tensor of shape `[batch, seq_len]`.
         std::optional<infinilm::runtime::Tensor> input_ids;
         /// Position IDs tensor of shape `[batch, seq_len]` or `[seq_len]`.
@@ -177,6 +181,9 @@ public:
     Output get_output();
 
     std::string info() const;
+
+    // Topology of this worker's rank (read-only; set at construction).
+    const engine::distributed::RankInfo &rank_info() const { return rank_info_; }
 
 private:
     void thread_loop();

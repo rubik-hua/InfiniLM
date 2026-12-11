@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "../../parallel/topology.hpp"
 #include "dist_config.hpp"
 
@@ -71,6 +73,16 @@ struct RankInfo {
     int world_rank;
     // Inter-node communicator
     infinicclComm_t world_comm;
+    // Wide-EP: communicator spanning dp_size * tp_size ranks (EP world).
+    // Null unless wide-EP is enabled; falls back to `comm` semantics.
+    infinicclComm_t ep_comm;
+    // EP world size (= dp_size * tp_size when wide-EP is on, else tp_size)
+    int ep_size;
+    // Global EP rank in the EP world
+    int ep_rank;
+    // Data-parallel attention group this rank belongs to
+    int dp_size;
+    int dp_rank;
 
     explicit RankInfo(infinilm::runtime::Device device)
         : device(std::move(device)),
@@ -81,7 +93,12 @@ struct RankInfo {
           pp_stage(0),
           world_size(1),
           world_rank(0),
-          world_comm(nullptr) {}
+          world_comm(nullptr),
+          ep_comm(nullptr),
+          ep_size(1),
+          ep_rank(0),
+          dp_size(1),
+          dp_rank(0) {}
 
     std::string to_string() const {
         std::stringstream ss;
@@ -110,15 +127,23 @@ public:
     RankInfo get_rank_info(int rank) const;
 
     int tp_size() const;
+    // Number of RankWorkers this process hosts (== device list size). Under
+    // single-process multi-DP simulation this exceeds tp_size().
+    int local_rank_count() const;
 
     ~CommunicationGroup();
 
 protected:
     DistConfig dist_config_;
     infinilm::runtime::Device::Type device_type_;
-    parallel::Topology topology_;
+    std::optional<parallel::Topology> topology_;
     std::vector<infinicclComm_t> communicators_;
     std::vector<infinicclComm_t> world_communicators_;
+    // Wide-EP group spanning dp_size * tp_size ranks (null when dp_size==1).
+    std::vector<infinicclComm_t> ep_communicators_;
+    // Single-process multi-DP simulation: per-group TP size (>0 when the
+    // device list spans dp_size groups). 0 otherwise.
+    int simulation_group_tp_;
 };
 
 } // namespace infinilm::engine::distributed

@@ -199,6 +199,8 @@ class Scheduler:
         nsa_owner_pool_epoch: int | None = None,
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        dp_size: int = 1,
+        dp_rank: int = 0,
     ):
         if nsa_owner_pool_epoch is not None and (
             connector is not None or has_mamba_cache
@@ -207,6 +209,10 @@ class Scheduler:
         self.waiting_queue = janus.Queue()
         self.running_queue = janus.Queue()
         self.max_batch_size = max_batch_size
+        # Wide-EP runs replicated attention: every DP group hosts every
+        # request, so the scheduler has no per-group routing.
+        self.dp_size = max(1, int(dp_size))
+        self.dp_rank = int(dp_rank)
 
         self.finished_receiving_kv_req_ids: set[str] = set()
         self.failed_receiving_kv_req_ids: set[str] = set()
@@ -473,6 +479,7 @@ class Scheduler:
     def schedule(self) -> Optional[SchedulerOutput]:
         """Schedule and return batch of requests to execute."""
         self._ensure_scheduler_thread()
+
         if self._nsa_owner_clock is not None and self._nsa_pending_handoff is not None:
             raise RuntimeError(
                 "NSA previous managed batch must be consumed before another schedule"

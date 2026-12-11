@@ -68,6 +68,8 @@ class BaseConfig:
         self.master_addr = self.args.master_addr
         self.master_port = self.args.master_port
         self.dp = self.args.dp
+        self.dp_rank = self.args.dp_rank if self.args.dp_rank is not None else 0
+        self.dp_simulate = bool(getattr(self.args, "dp_simulate", False))
         self.ep = self.args.ep
         self.moe_ep_backend = self.args.moe_ep_backend
 
@@ -208,6 +210,21 @@ class BaseConfig:
             default=29500,
         )
         self.parser.add_argument("--dp", "--data-parallel-size", type=int, default=1)
+        self.parser.add_argument(
+            "--dp-rank",
+            dest="dp_rank",
+            type=int,
+            default=None,
+            help="wide-EP: index of the DP attention group this node hosts",
+        )
+        self.parser.add_argument(
+            "--dp-simulate",
+            dest="dp_simulate",
+            action="store_true",
+            help="wide-EP debug: one process hosts the whole EP world "
+            "(dp*tp local GPUs simulate dp_size nodes); never for real "
+            "multi-node deployment",
+        )
         self.parser.add_argument(
             "--ep", "--expert-parallel-size", type=int, default=None
         )

@@ -43,7 +43,8 @@ struct ExpertPlacement {
 const char *ep_backend_name(EPBackend backend);
 
 EPConfig make_ep_config(const std::string &backend, size_t configured_ep_size,
-                        size_t tp_size, size_t tp_rank);
+                        size_t tp_size, size_t tp_rank,
+                        size_t world_ep_size = 0, size_t world_ep_rank = 0);
 
 ExpertPlacement make_expert_placement(const EPConfig &config,
                                       size_t global_num_experts);

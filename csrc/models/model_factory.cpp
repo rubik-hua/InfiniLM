@@ -20,9 +20,13 @@ void models::validate_runtime_construction(const std::shared_ptr<config::ModelCo
     if (rank.device != runtime.device() || rank.tp_size <= 0 || rank.tp_rank < 0 || rank.tp_rank >= rank.tp_size
         || rank.pp_size <= 0 || rank.pp_stage < 0 || rank.pp_stage >= rank.pp_size
         || rank.world_size <= 0 || rank.world_rank < 0 || rank.world_rank >= rank.world_size
-        || static_cast<int64_t>(rank.world_size) != static_cast<int64_t>(rank.tp_size) * rank.pp_size
-        || static_cast<int64_t>(rank.world_rank) != static_cast<int64_t>(rank.pp_stage) * rank.tp_size + rank.tp_rank
-        || (rank.tp_size > 1 && !rank.comm) || (rank.pp_size > 1 && !rank.world_comm)) {
+        || static_cast<int64_t>(rank.world_size) != static_cast<int64_t>(rank.tp_size) * rank.pp_size * rank.dp_size
+        || static_cast<int64_t>(rank.world_rank) != (static_cast<int64_t>(rank.pp_stage) * rank.dp_size + rank.dp_rank) * rank.tp_size + rank.tp_rank
+        || (rank.tp_size > 1 && !rank.comm) || (rank.pp_size > 1 && !rank.world_comm)
+        || (rank.dp_size <= 0 || rank.dp_rank < 0 || rank.dp_rank >= rank.dp_size)
+        || (static_cast<int64_t>(rank.ep_size) != static_cast<int64_t>(rank.tp_size) * rank.dp_size)
+        || (static_cast<int64_t>(rank.ep_rank) != (static_cast<int64_t>(rank.pp_stage) * rank.dp_size + rank.dp_rank) * rank.tp_size + rank.tp_rank)
+        || (rank.ep_size > rank.tp_size && !rank.ep_comm)) {
         throw std::invalid_argument("model construction rank topology is invalid");
     }
 }

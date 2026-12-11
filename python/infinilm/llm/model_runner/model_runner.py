@@ -94,13 +94,23 @@ class ModelRunner:
             model_path=config.model_path,
             device=self.device,
             distributed_config=DistConfig(
-                config.tensor_parallel_size,
+                # Single-process multi-DP simulation (--dp-simulate): one
+                # process hosts all dp_size TP groups, so the device list
+                # spans dp*tp GPUs while topology tp_size stays per-group.
+                # A real multi-node deployment hosts only its own tp GPUs:
+                # the EP world spans the nodes via the wide-EP communicator.
+                tp_device_ids=list(range(config.tensor_parallel_size * config.dp_size))
+                if config.dp_size > 1 and config.dp_simulate
+                else config.tensor_parallel_size,
                 moe_ep_backend=config.moe_ep_backend,
                 moe_ep_size=config.moe_ep_size,
                 pp_size=config.pipeline_parallel_size,
                 pp_stage=config.pipeline_parallel_stage,
                 master_addr=config.master_addr,
                 master_port=config.master_port,
+                dp_size=config.dp_size,
+                dp_rank=config.dp_rank,
+                dp_simulate=config.dp_simulate,
             ),
             cache_config=cache_config,
             enable_graph_compiling=config.enable_graph,

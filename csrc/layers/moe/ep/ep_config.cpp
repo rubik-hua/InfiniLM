@@ -49,11 +49,16 @@ const char *ep_backend_name(EPBackend backend) {
 }
 
 EPConfig make_ep_config(const std::string &backend_name, size_t configured_ep_size,
-                        size_t tp_size, size_t tp_rank) {
+                        size_t tp_size, size_t tp_rank,
+                        size_t world_ep_size, size_t world_ep_rank) {
     EPConfig config;
     std::string backend = lower_string(backend_name);
     if (backend == "auto") {
-        backend = configured_ep_size > 1 ? "local_allreduce" : "disabled";
+        // Wide-EP (world EP spanning multiple DP groups) always needs the
+        // gather/scatter dispatcher; the local-allreduce shortcut only holds
+        // when the EP world coincides with the local TP group.
+        backend = world_ep_size > tp_size ? "allgather_reducescatter"
+                                          : (configured_ep_size > 1 ? "local_allreduce" : "disabled");
     }
     config.backend = parse_backend(backend);
 
@@ -65,8 +70,15 @@ EPConfig make_ep_config(const std::string &backend_name, size_t configured_ep_si
         config.deepep_mode = DeepEPMode::Auto;
     }
 
-    config.ep_size = configured_ep_size == 0 ? tp_size : configured_ep_size;
-    config.ep_rank = tp_rank;
+    // Wide-EP identity comes from the [pp][dp][tp] topology (world EP),
+    // overriding the legacy TP-group identity whenever it differs.
+    if (world_ep_size > 0 && world_ep_size != tp_size) {
+        config.ep_size = world_ep_size;
+        config.ep_rank = world_ep_rank;
+    } else {
+        config.ep_size = configured_ep_size == 0 ? tp_size : configured_ep_size;
+        config.ep_rank = tp_rank;
+    }
 
     if (config.ep_size == 0) {
         throw std::runtime_error("MoE EP size must be greater than 0");

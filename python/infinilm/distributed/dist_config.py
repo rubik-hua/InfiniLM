@@ -13,6 +13,9 @@ class DistConfig:
         pp_stage=0,
         master_addr="127.0.0.1",
         master_port=29500,
+        dp_size=1,
+        dp_rank=0,
+        dp_simulate=False,
     ):
         from infinilm.lib import _infinilm
 
@@ -31,6 +34,33 @@ class DistConfig:
         self.pp_stage = pp_stage
         self.master_addr = master_addr
         self.master_port = master_port
+        self._underlying.dp_size = dp_size
+        self._underlying.dp_rank = dp_rank
+        self._underlying.dp_simulate = dp_simulate
+
+    @property
+    def dp_size(self):
+        return self._underlying.dp_size
+
+    @dp_size.setter
+    def dp_size(self, value):
+        self._underlying.dp_size = int(value)
+
+    @property
+    def dp_rank(self):
+        return self._underlying.dp_rank
+
+    @dp_rank.setter
+    def dp_rank(self, value):
+        self._underlying.dp_rank = int(value)
+
+    @property
+    def dp_simulate(self):
+        return self._underlying.dp_simulate
+
+    @dp_simulate.setter
+    def dp_simulate(self, value):
+        self._underlying.dp_simulate = bool(value)
 
     @property
     def tp_device_ids(self):

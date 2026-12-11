@@ -30,8 +30,13 @@ MoeMLP::MoeMLP(infinilm::runtime::Runtime &runtime,
     moe_intermediate_size_ = model_config->get<size_t>("moe_intermediate_size");
     use_bias_ = model_config->get_or<bool>("mlp_bias", false);
 
-    int tp_rank = rank_info.tp_rank;
-    int tp_size = rank_info.tp_size;
+    // Wide-EP: every EP rank owns whole experts (full intermediate), so the
+    // expert MLP must not shard again by TP; the outer EP combine allreduce
+    // replaces the per-expert row-parallel allreduce.
+    const bool wide_ep =
+        static_cast<size_t>(rank_info.ep_size) != static_cast<size_t>(rank_info.tp_size);
+    int tp_rank = wide_ep ? 0 : rank_info.tp_rank;
+    int tp_size = wide_ep ? 1 : rank_info.tp_size;
     if (moe_intermediate_size_ % static_cast<size_t>(tp_size) != 0) {
         throw std::invalid_argument("MoeMLP intermediate size must be divisible by TP size");
     }
@@ -49,7 +54,8 @@ MoeMLP::MoeMLP(infinilm::runtime::Runtime &runtime,
         this->bind_child("up_proj", up_proj_);
         down_proj_ = std::make_shared<layers::linear::RowParallelLinear>(
             runtime, moe_intermediate_size_, hidden_size_, quantization_method,
-            use_bias_, dtype, tp_rank, tp_size, rank_info.comm);
+            use_bias_, dtype, tp_rank, tp_size,
+            wide_ep ? nullptr : rank_info.comm);
         this->bind_child("down_proj", down_proj_);
     } catch (...) {
         try {

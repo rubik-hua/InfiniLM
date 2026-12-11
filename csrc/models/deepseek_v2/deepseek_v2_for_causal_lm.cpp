@@ -10,6 +10,12 @@
 #include <stdexcept>
 #include <string>
 
+extern "C" {
+void deepseek_probe_reset();
+void deepseek_probe_report();
+void deepseek_moe_probe_report();
+}
+
 namespace infinilm::models::deepseek_v2 {
 
 DeepseekV2Model::DeepseekV2Model(infinilm::runtime::Runtime &runtime,
@@ -51,9 +57,12 @@ infinilm::runtime::Tensor DeepseekV2Model::forward(const infinilm::InfinilmModel
     auto hidden_states = embed_tokens_->forward(runtime, input_ids);
 
     infinilm::runtime::Tensor residual;
+    deepseek_probe_reset();
     for (const auto &layer : layers_) {
         layer->forward(positions, hidden_states, residual, forward_context);
     }
+    deepseek_probe_report();
+    deepseek_moe_probe_report();
     norm_->forward_inplace(runtime, hidden_states, residual);
     return hidden_states;
 }

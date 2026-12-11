@@ -7,8 +7,15 @@
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../utils.hpp"
 #include "execution/graph/graph.hpp"
+#include "../../layers/moe/ep/ep_config.hpp"
+#include <infiniccl/infiniccl.h>
+
 #include "runtime/runtime.hpp"
+#include "../../utils.hpp"
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "spdlog/spdlog.h"
@@ -16,6 +23,12 @@
 
 namespace infinilm::models::deepseek_v2 {
 namespace {
+// TIMING-ONLY A/B switch: INFINILM_SKIP_EP_AR=1 skips the wide-EP allreduce.
+// Results are WRONG when set; only for host-time decomposition.
+static bool skip_ep_ar_flag() {
+    static const bool v = std::getenv("INFINILM_SKIP_EP_AR") != nullptr;
+    return v;
+}
 
 bool supports_fused_deepseek_moe(infinilm::runtime::Device::Type device_type) {
     switch (device_type) {
@@ -107,7 +120,8 @@ DeepseekV2TopKRouter::forward(infinilm::runtime::Runtime &runtime, const infinil
 
 DeepseekV2Experts::DeepseekV2Experts(infinilm::runtime::Runtime &runtime,
                                      std::shared_ptr<infinilm::config::ModelConfig> model_config,
-                                     const engine::distributed::RankInfo &rank_info) {
+                                     const engine::distributed::RankInfo &rank_info,
+                                     const layers::moe::EPConfig &ep_config) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("DeepseekV2Experts construction requires eager Runtime");
@@ -118,6 +132,7 @@ DeepseekV2Experts::DeepseekV2Experts(infinilm::runtime::Runtime &runtime,
         throw std::invalid_argument("Invalid explicit Deepseek construction resources");
     }
     try {
+        const auto &dtype = model_config->get_dtype();
         hidden_size_ = model_config->get<size_t>("hidden_size");
         moe_intermediate_size_ = model_config->get<size_t>("moe_intermediate_size");
         num_experts_ = model_config->get<size_t>("num_experts");
@@ -127,20 +142,43 @@ DeepseekV2Experts::DeepseekV2Experts(infinilm::runtime::Runtime &runtime,
         }
         tp_size_ = static_cast<size_t>(rank_info.tp_size);
         communicator_ = rank_info.comm;
+        // Honor an explicit --moe-ep-backend disabled: wide-EP dispatch only
+        // when the resolved backend is not Disabled AND the world EP actually
+        // spans more than the local TP group.
+        wide_ep_ = ep_config.backend != layers::moe::EPBackend::Disabled
+            && static_cast<size_t>(rank_info.ep_size) != static_cast<size_t>(rank_info.tp_size);
+        ep_size_ = static_cast<size_t>(rank_info.ep_size);
+        ep_rank_ = static_cast<size_t>(rank_info.ep_rank);
+        ep_communicator_ = rank_info.ep_comm;
+        const layers::moe::ExpertPlacement placement =
+            layers::moe::make_expert_placement(
+                layers::moe::EPConfig{wide_ep_ ? layers::moe::EPBackend::AllGatherReduceScatter
+                                                : layers::moe::EPBackend::Disabled,
+                                      ep_rank_, ep_size_, layers::moe::DeepEPMode::Auto},
+                num_experts_);
+        local_expert_start_ = placement.local_expert_start;
+        local_num_experts_ = placement.local_num_experts;
 
-        experts_.reserve(num_experts_);
-        gate_weights_.reserve(num_experts_);
-        up_weights_.reserve(num_experts_);
-        down_weights_.reserve(num_experts_);
-        for (size_t i = 0; i < num_experts_; ++i) {
+        const size_t experts_to_materialize = wide_ep_ ? local_num_experts_ : num_experts_;
+        experts_.reserve(experts_to_materialize);
+        gate_weights_.reserve(experts_to_materialize);
+        up_weights_.reserve(experts_to_materialize);
+        down_weights_.reserve(experts_to_materialize);
+        for (size_t i = 0; i < experts_to_materialize; ++i) {
             // Publish the member owner before registry/vector operations can throw.
+            // With wide-EP the materialized slice covers global experts
+            // [local_expert_start_, local_expert_start_ + local_num_experts_).
+            // Children are named by GLOBAL expert index so checkpoint keys route
+            // to the owning rank without loader-side renaming.
+            const size_t child_name = wide_ep_ ? local_expert_start_ + i : i;
             experts_.push_back(std::make_shared<DeepseekV2ExpertMLP>(runtime, model_config, rank_info));
-            this->bind_child(std::to_string(i), experts_.back());
+            this->bind_child(std::to_string(child_name), experts_.back());
             gate_weights_.push_back(experts_.back()->gate_weight());
             up_weights_.push_back(experts_.back()->up_weight());
             down_weights_.push_back(experts_.back()->down_weight());
         }
         local_moe_intermediate_size_ = gate_weights_.empty() ? moe_intermediate_size_ : gate_weights_.front()->shape()[0];
+
     } catch (...) {
         try {
             runtime.syncStream();
@@ -149,11 +187,115 @@ DeepseekV2Experts::DeepseekV2Experts(infinilm::runtime::Runtime &runtime,
     }
 }
 
+void DeepseekV2Experts::remap_routes_to_local(infinilm::runtime::Runtime &runtime,
+                                              const infinilm::runtime::Tensor &top_k_index,
+                                              const infinilm::runtime::Tensor &top_k_weights,
+                                              infinilm::runtime::Tensor &local_ids,
+                                              infinilm::runtime::Tensor &local_weights) const {
+    // Host-side remap for the cpu-routed fallback path only (the fused path
+    // remaps on device through infini::ops::MoeRemapRoutes). Global ids inside
+    // this rank's slice become slice-local ids, everything else becomes -1
+    // with weight 0; the executor skips negative ids.
+    runtime.assertOwnerThread();
+    auto contiguous_ids = top_k_index->contiguous(runtime);
+    auto contiguous_weights = top_k_weights->contiguous(runtime);
+    const size_t count = contiguous_ids->numel();
+    const bool ids_i64 = contiguous_ids->dtype() == infinilm::runtime::DataType::kInt64;
+    if (!ids_i64
+        && contiguous_ids->dtype() != infinilm::runtime::DataType::kInt32) {
+        throw std::runtime_error("remap_routes_to_local: unsupported id dtype");
+    }
+    std::vector<std::int64_t> raw_ids(count, 0);
+    if (ids_i64) {
+        runtime.memcpyD2H(raw_ids.data(), contiguous_ids->data(), contiguous_ids->nbytes());
+    } else {
+        std::vector<std::int32_t> raw_ids_i32(count);
+        runtime.memcpyD2H(raw_ids_i32.data(), contiguous_ids->data(), contiguous_ids->nbytes());
+        for (size_t i = 0; i < count; ++i) {
+            raw_ids[i] = raw_ids_i32[i];
+        }
+    }
+    std::vector<float> raw_weights(count, 0.0f);
+    switch (contiguous_weights->dtype()) {
+    case infinilm::runtime::DataType::kFloat32:
+        runtime.memcpyD2H(raw_weights.data(), contiguous_weights->data(),
+                          contiguous_weights->nbytes());
+        break;
+    case infinilm::runtime::DataType::kBFloat16:
+    case infinilm::runtime::DataType::kFloat16: {
+        static_assert(sizeof(std::uint16_t) == 2, "16-bit weight decode requires 2-byte host type");
+        std::vector<std::uint16_t> packed(count);
+        runtime.memcpyD2H(packed.data(), contiguous_weights->data(), count * sizeof(std::uint16_t));
+        for (size_t i = 0; i < count; ++i) {
+            raw_weights[i] = contiguous_weights->dtype() == infinilm::runtime::DataType::kBFloat16
+                ? bf16_to_f32(packed[i])
+                : f16_to_f32(packed[i]);
+        }
+        break;
+    }
+    default:
+        throw std::runtime_error("remap_routes_to_local: unsupported weight dtype");
+    }
+    // The upload buffer dtype must match the destination tensor: the router
+    // hands out int32 ids today, but the contract is dtype-agnostic so an
+    // int64 routing path uploads int64 (round-2 review, item 3).
+    std::vector<std::int64_t> host_ids_i64;
+    std::vector<std::int32_t> host_ids_i32;
+    const void *host_ids_ptr = nullptr;
+    if (local_ids->dtype() == infinilm::runtime::DataType::kInt64) {
+        host_ids_i64.assign(count, -1);
+    } else if (local_ids->dtype() == infinilm::runtime::DataType::kInt32) {
+        host_ids_i32.assign(count, -1);
+    } else {
+        throw std::runtime_error("remap_routes_to_local: unsupported destination id dtype");
+    }
+    std::vector<float> host_weights(count, 0.0f);
+    for (size_t i = 0; i < count; ++i) {
+        const std::int64_t global = raw_ids[i];
+        if (global >= 0 && static_cast<size_t>(global) >= local_expert_start_
+            && static_cast<size_t>(global) < local_expert_start_ + local_num_experts_) {
+            const auto local = static_cast<std::int64_t>(static_cast<size_t>(global) - local_expert_start_);
+            if (host_ids_i64.size()) {
+                host_ids_i64[i] = local;
+            } else {
+                host_ids_i32[i] = static_cast<std::int32_t>(local);
+            }
+            host_weights[i] = raw_weights[i];
+        }
+    }
+    host_ids_ptr = host_ids_i64.size()
+        ? static_cast<const void *>(host_ids_i64.data())
+        : static_cast<const void *>(host_ids_i32.data());
+    runtime.memcpyH2D(local_ids->data(), host_ids_ptr, local_ids->nbytes(), false);
+    if (local_weights->dtype() == infinilm::runtime::DataType::kFloat32) {
+        runtime.memcpyH2D(local_weights->data(), host_weights.data(), local_weights->nbytes(), false);
+    } else if (local_weights->dtype() == infinilm::runtime::DataType::kBFloat16
+               || local_weights->dtype() == infinilm::runtime::DataType::kFloat16) {
+        // Convert through the IEEE-accurate helpers so subnormals and overflow
+        // follow the standard (round-2 review, item 4); a byte-truncated
+        // memcpy would feed the kernel garbage scales.
+        std::vector<std::uint16_t> packed(count);
+        for (size_t i = 0; i < count; ++i) {
+            packed[i] = local_weights->dtype() == infinilm::runtime::DataType::kBFloat16
+                ? f32_to_bf16(host_weights[i])
+                : f32_to_f16(host_weights[i]);
+        }
+        runtime.memcpyH2D(local_weights->data(), packed.data(), local_weights->nbytes(), false);
+    } else {
+        throw std::runtime_error("remap_routes_to_local: unsupported destination weight dtype");
+    }
+    // No syncStream: the H2D copies land on the runtime stream and the
+    // executor reads the tables on that same stream.
+}
+
 infinilm::runtime::Tensor DeepseekV2Experts::forward_cpu_routed_(infinilm::runtime::Runtime &runtime,
                                                                  const infinilm::runtime::Tensor &hidden_states,
                                                                  const infinilm::runtime::Tensor &top_k_index,
                                                                  const infinilm::runtime::Tensor &top_k_weights) const {
     runtime.assertOwnerThread();
+    // Host-side fallback executor for devices without the fused kernel.
+    // On the wide-EP path forward() remaps the routes before calling here,
+    // so the ids are already slice-local (negative = not owned).
     auto final_hidden_states = infinilm::runtime::Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
     // One body for eager and explicit host replay. Never read routes while recording.
     const auto execute = [](infinilm::runtime::Runtime &runtime,
@@ -184,7 +326,13 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward_cpu_routed_(infinilm::runti
             for (size_t k = 0; k < num_experts_per_tok; ++k) {
                 const int index = top_k_index_ptr[route_row + k];
                 const float score = top_k_weights_ptr[route_row + k];
-                ASSERT(index >= 0 && static_cast<size_t>(index) < experts.size());
+                // Wide-EP remap marks routes hosted by other EP ranks with -1;
+                // this rank simply skips them (their contribution arrives via
+                // the EP combine allreduce).
+                if (index < 0) {
+                    continue;
+                }
+                ASSERT(static_cast<size_t>(index) < experts.size());
                 experts[index]->set_alpha(score);
                 auto expert_out = experts[index]->forward(runtime, hidden_states_i);
                 if (k == 0) {
@@ -214,8 +362,15 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward_cpu_routed_(infinilm::runti
         execute(runtime, hidden_states, top_k_index, top_k_weights,
                 final_hidden_states, experts_, num_experts_per_tok_);
     }
+    if (wide_ep_ && ep_communicator_ != nullptr && ep_size_ > 1 && !skip_ep_ar_flag()) {
+        // Fallback path computes only this rank's slice; combine the partial
+        // sums across the EP world, matching the fused path.
+        infinilm::engine::distributed::allreduce_(runtime, final_hidden_states, final_hidden_states, infinicclSum, ep_communicator_);
+    }
     return final_hidden_states;
 }
+
+
 
 infinilm::runtime::Tensor DeepseekV2Experts::forward(infinilm::runtime::Runtime &runtime,
                                                      const infinilm::runtime::Tensor &hidden_states,
@@ -226,25 +381,64 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward(infinilm::runtime::Runtime 
     if (hidden_states->device() != runtime.device() || top_k_index->device() != runtime.device() || top_k_weights->device() != runtime.device()) {
         throw std::invalid_argument("Deepseek MoE inputs must belong to the supplied Runtime device");
     }
+    // Wide-EP remap happens once here so every downstream path (fused, host
+    // fallback) consumes slice-local ids: this rank materialized the expert
+    // slice [local_expert_start_, local_expert_start_ + local_num_experts_).
+    // Owned experts rebase into the local id space; out-of-slice routes
+    // become -1 with weight 0 and every kernel skips them. After the local
+    // partial sums, one all-reduce over the EP world combines the slices.
+    if (wide_ep_) {
+        auto local_ids = infinilm::runtime::Tensor::empty(runtime, top_k_index->shape(), infinilm::runtime::DataType::kInt32);
+        auto local_weights = infinilm::runtime::Tensor::empty(runtime, top_k_weights->shape(), top_k_weights->dtype());
+        if (supports_fused_deepseek_moe(hidden_states->device().type())
+            && (hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
+                || hidden_states->dtype() == infinilm::runtime::DataType::kFloat16)) {
+            // Device-side remap: one elementwise kernel, no D2H, no host
+            // synchronization, capture-safe for graph recording. This removes
+            // the per-layer D2H round trip that dominated decode time.
+            infinilm::execution::submit<infini::ops::MoeRemapRoutes>(
+                runtime, infini::ops::MoeRemapRoutes::DefaultConfig(runtime.device().type()),
+                local_ids, local_weights, top_k_index, top_k_weights,
+                local_expert_start_, local_num_experts_);
+            INFINILM_TRACE_OP(MoeRemapRoutes, local_ids);
+            return forward_fused_(runtime, hidden_states, local_ids, local_weights);
+        }
+        remap_routes_to_local(runtime, top_k_index, top_k_weights, local_ids, local_weights);
+        return forward_cpu_routed_(runtime, hidden_states, local_ids, local_weights);
+    }
     if (supports_fused_deepseek_moe(hidden_states->device().type())
         && (hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
             || hidden_states->dtype() == infinilm::runtime::DataType::kFloat16)) {
-        // Fallback is selected before entering this branch. Once fused
-        // execution is attempted, propagate compute and collective errors.
-        auto output = infinilm::runtime::Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
-        infinilm::execution::submit<infini::ops::DeepseekMoe>(
-            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-            infini::ops::DeepseekMoe::DefaultConfig(runtime.device().type()),
-            output, hidden_states, top_k_index, top_k_weights,
-            gate_weights_, up_weights_, down_weights_,
-            local_moe_intermediate_size_, num_experts_);
-        INFINILM_TRACE_OP(DeepseekMoe, output);
-        if (tp_size_ > 1 && communicator_ != nullptr) {
-            infinilm::engine::distributed::allreduce_(runtime, output, output, infinicclSum, communicator_);
-        }
-        return output;
+        return forward_fused_(runtime, hidden_states, top_k_index, top_k_weights);
     }
     return forward_cpu_routed_(runtime, hidden_states, top_k_index, top_k_weights);
+}
+
+infinilm::runtime::Tensor DeepseekV2Experts::forward_fused_(infinilm::runtime::Runtime &runtime,
+                                                            const infinilm::runtime::Tensor &hidden_states,
+                                                            const infinilm::runtime::Tensor &top_k_index,
+                                                            const infinilm::runtime::Tensor &top_k_weights) const {
+    runtime.assertOwnerThread();
+    auto output = infinilm::runtime::Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
+    // Fused DeepseekMoe consumes slice-local ids directly: the routing
+    // kernels bounds-check ids against the materialized table and skip
+    // negative routes, so the per-rank partial sum covers exactly the local
+    // slice. Compute and collective errors propagate.
+    infinilm::execution::submit<infini::ops::DeepseekMoe>(
+        runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+        infini::ops::DeepseekMoe::DefaultConfig(runtime.device().type()),
+        output, hidden_states, top_k_index, top_k_weights,
+        gate_weights_, up_weights_, down_weights_,
+        local_moe_intermediate_size_, wide_ep_ ? local_num_experts_ : num_experts_);
+    INFINILM_TRACE_OP(DeepseekMoe, output);
+    if (wide_ep_) {
+        if (ep_communicator_ != nullptr && ep_size_ > 1 && !skip_ep_ar_flag()) {
+            infinilm::engine::distributed::allreduce_(runtime, output, output, infinicclSum, ep_communicator_);
+        }
+    } else if (tp_size_ > 1 && communicator_ != nullptr) {
+        infinilm::engine::distributed::allreduce_(runtime, output, output, infinicclSum, communicator_);
+    }
+    return output;
 }
 
 DeepseekV2MoE::DeepseekV2MoE(infinilm::runtime::Runtime &runtime,
@@ -264,7 +458,7 @@ DeepseekV2MoE::DeepseekV2MoE(infinilm::runtime::Runtime &runtime,
     }
     try {
         gate_ = this->bind_child("gate", std::make_shared<std::remove_reference_t<decltype(*gate_)>>(runtime, model_config));
-        experts_ = this->bind_child("experts", std::make_shared<std::remove_reference_t<decltype(*experts_)>>(runtime, model_config, rank_info));
+        experts_ = this->bind_child("experts", std::make_shared<std::remove_reference_t<decltype(*experts_)>>(runtime, model_config, rank_info, ep_config));
 
         const size_t n_shared_experts = model_config->get_or<size_t>("n_shared_experts", 0);
         has_shared_experts_ = n_shared_experts > 0;
@@ -282,14 +476,40 @@ DeepseekV2MoE::DeepseekV2MoE(infinilm::runtime::Runtime &runtime,
     }
 }
 
+namespace {
+long long now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct MoeProbe {
+    long long gate = 0, experts = 0, shared = 0, count = 0;
+    long long tokens_max = 0, tokens_last = 0;
+};
+thread_local MoeProbe t_moe_probe;
+extern "C" void deepseek_moe_probe_report() {
+    if (t_moe_probe.count == 0) return;
+    spdlog::info("[moe-probe] steps={} tokens(max/last)={}/{} gate={:.3f} experts={:.3f} shared+add={:.3f} ms/step",
+                 t_moe_probe.count, t_moe_probe.tokens_max, t_moe_probe.tokens_last,
+                 t_moe_probe.gate / 1e6, t_moe_probe.experts / 1e6,
+                 t_moe_probe.shared / 1e6);
+    t_moe_probe = MoeProbe{};
+}
+} // namespace
+
 infinilm::runtime::Tensor DeepseekV2MoE::forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     runtime.assertOwnerThread();
     ASSERT(hidden_states->ndim() == 3);
+    const bool prof = std::getenv("INFINILM_STEP_PROFILE") != nullptr;
+    const long long q0 = prof ? now_ns() : 0;
     const auto shape = hidden_states->shape();
     auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
 
     auto [routing_weights, selected_experts] = gate_->forward(runtime, hidden_states_reshaped);
-    auto final_hidden_states = experts_->forward(runtime, hidden_states_reshaped, selected_experts, routing_weights)->view(shape);
+    const long long q1 = prof ? now_ns() : 0;
+    auto routed_out = experts_->forward(runtime, hidden_states_reshaped, selected_experts, routing_weights);
+    const long long q2 = prof ? now_ns() : 0;
+    auto final_hidden_states = routed_out->view(shape);
+    const long long q3 = prof ? now_ns() : 0;
     if (has_shared_experts_) {
         auto shared_out = shared_experts_->forward(runtime, hidden_states);
         {
@@ -299,6 +519,15 @@ infinilm::runtime::Tensor DeepseekV2MoE::forward(infinilm::runtime::Runtime &run
             INFINILM_TRACE_OP(Add, ops_output);
             final_hidden_states = std::move(ops_output);
         }
+    }
+    if (prof) {
+        const long long ntok = static_cast<long long>(shape[0]) * static_cast<long long>(shape[1]);
+        t_moe_probe.gate += q1 - q0;
+        t_moe_probe.experts += q2 - q1;
+        t_moe_probe.shared += now_ns() - q3;
+        t_moe_probe.tokens_last = ntok;
+        if (ntok > t_moe_probe.tokens_max) t_moe_probe.tokens_max = ntok;
+        ++t_moe_probe.count;
     }
     return final_hidden_states;
 }
