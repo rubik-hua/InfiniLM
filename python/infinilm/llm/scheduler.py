@@ -13,10 +13,7 @@ from typing import List, Optional
 import janus
 
 from infinilm.llm.cache_manager import BlockManager, MambaCacheManager
-from infinilm.llm.mamba_snapshot_pool import (
-    DEFAULT_SNAPSHOT_SLOTS,
-    MambaSnapshotManager,
-)
+from infinilm.llm.mamba_snapshot_pool import MambaSnapshotManager
 from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first
 from infinilm.llm.request import InferenceRequest, RequestStatus
 
@@ -157,9 +154,6 @@ class SpeculativeCacheOps:
                     self._pending = None
 
 
-# Snapshot rows reserved from the tail of the mamba state pool. Each slot
-# holds one prefix's recurrent state across every linear-attention layer and
-# TP rank; 32 slots balance agent-style prefix reuse against ~75 MB per slot
 # Number of most-recent requests the logged prefix-cache hit rate
 # covers; matches the vLLM CachingMetrics default.
 PREFIX_HIT_RATE_WINDOW = 1000
@@ -248,50 +242,48 @@ class Scheduler:
             ),
         )
         self.has_mamba_cache = has_mamba_cache
-        # Hybrid models (qwen3-next / qwen3.5 / kimi-k3) expose their
-        # linear-attention layers through config layer_types; a pure mamba
-        # model does not and cannot participate in state snapshots.
-        self._model_has_linear_attention_layers = bool(has_linear_attention_layers)
-        # Linear-attention state snapshots keyed by prefix block hash. A
+        # Linear-attention state snapshots keyed by prefix block hash: a
         # snapshot lets a later request with the same prefix start its
         # prefill from the cached recurrent state instead of the zero
-        # state. Reserved rows live at the tail of the state pool; all
-        # mechanics (slot -> row conversion, warn-once, stats) live in
-        # MambaSnapshotManager. Only hybrid (qwen3-next style) models
-        # keep per-layer ssm/conv state pools the engine can copy; a pure
-        # `mamba` model routes its state through kv_cache_vec instead and
-        # COPY_MAMBA_STATE would copy zero layers, so snapshots there
-        # would be unrecoverable.
+        # state. Sizing, capability gating, slot -> tail-row conversion,
+        # warn-once and stats all live in MambaSnapshotManager; None here
+        # simply disables snapshot reuse (mamba requests then skip KV
+        # prefix reuse entirely - see _truncate_mamba_prefill_hit).
         pool_rows = num_mamba_cache_blocks or max(2, num_blocks // 4)
-        # Never let the snapshot reservation starve request rows below
-        # the pool's own minimum: the manager scales it down for small
-        # pools instead of failing startup.
-        reserved_rows = (
-            max(0, min(DEFAULT_SNAPSHOT_SLOTS, pool_rows - 2))
-            if has_mamba_cache and enable_prefix_caching
+        # Never starve request rows below the pool minimum (zero-state row
+        # + at least one request row); create() re-clamps to the same cap.
+        reserved_tail = (
+            max(0, min(MambaSnapshotManager.DEFAULT_RESERVATION_CAP, pool_rows - 2))
+            if enable_prefix_caching
             else 0
         )
         self.mamba_cache_manager = (
             MambaCacheManager(
                 pool_rows,
-                reserved_tail_rows=reserved_rows,
+                reserved_tail_rows=reserved_tail,
             )
             if has_mamba_cache
             else None
         )
+        # Note: the tail reservation is charged even when create() below
+        # returns None (unsupported model); at worst the clamped cap in
+        # rows stays idle for the process lifetime. Reclaiming them per
+        # model type would fork the MambaCacheManager geometry, so accept
+        # the bounded waste.
         # Engine callback copying state rows between mamba rows; injected
         # by the engine once the model is ready (None until then).
         self.mamba_state_copier = None
         self.mamba_snapshot_pool = (
-            MambaSnapshotManager(
+            MambaSnapshotManager.create(
                 self.mamba_cache_manager,
+                enabled=(
+                    self.mamba_cache_manager is not None and enable_prefix_caching
+                ),
+                supports_snapshots=has_linear_attention_layers,
                 copy_rows=self._copy_mamba_rows,
-                num_slots=reserved_rows,
                 block_size=block_size,
             )
             if self.mamba_cache_manager is not None
-            and enable_prefix_caching
-            and self._model_has_linear_attention_layers
             else None
         )
         if self.mamba_snapshot_pool is not None:
@@ -641,31 +633,13 @@ class Scheduler:
                     # A hybrid request may only reuse a KV prefix up to a
                     # block boundary whose recurrent state snapshot exists:
                     # the snapshot restores the linear-attention rows so the
-                    # resumed prefill starts from the cached boundary.
-                    cached_block_table = []
-                    num_local_computed_tokens = 0
-                    if self.enable_prefix_caching:
-                        (
-                            snapshot_block_table,
-                            _,
-                        ) = self.cache_manager.get_computed_blocks(
-                            req.block_hashes, req.get_prompt_length() - 1
-                        )
-                        # Truncate the hit to the longest block boundary
-                        # covered by a recurrent state snapshot. Boundaries
-                        # without a snapshot have a zero state on restore.
-                        keep = self.mamba_snapshot_pool.longest_snapshotted_prefix(
-                            req.block_hashes
-                        )
-                        while len(snapshot_block_table) > keep:
-                            # Unpinned blocks are released as the hit
-                            # boundary shrinks; re-pin on the final one.
-                            self.cache_manager.free_blocks([snapshot_block_table.pop()])
-                        if snapshot_block_table:
-                            cached_block_table = snapshot_block_table
-                            num_local_computed_tokens = (
-                                len(snapshot_block_table) * self.block_size
-                            )
+                    # resumed prefill starts from the cached boundary. The
+                    # manager owns truncation here and restore after the
+                    # state row is allocated; a None manager (unsupported
+                    # model) drops the hit entirely.
+                    cached_block_table, num_local_computed_tokens = (
+                        self._truncate_mamba_prefill_hit(req)
+                    )
                 else:
                     # Plain KV prefix reuse: no recurrent state to restore.
                     if self.enable_prefix_caching:
@@ -786,29 +760,10 @@ class Scheduler:
                         )
                         deferred_requests.append(req)
                         break
-                    if num_local_computed_tokens > 0:
-                        # Cache hit: restore the prefix snapshot into the
-                        # fresh row so the resumed prefill starts from the
-                        # cached recurrent state. Must run here in the step
-                        # thread, before the row is read by any forward.
-                        hit_hash = req.block_hashes[
-                            num_local_computed_tokens // self.block_size - 1
-                        ]
-                        if not self.mamba_snapshot_pool.restore_into(hit_hash, req):
-                            # Unreachable while the hit boundary is pinned
-                            # (pinning keeps the evict hook silent), but if
-                            # it ever happens, running with reused KV plus a
-                            # zero/dirty state row corrupts silently: fail
-                            # loudly instead.
-                            # Unreachable while the hit boundary is pinned
-                            # (pinning keeps the evict hook silent), but if
-                            # it ever happens, running with reused KV plus a
-                            # zero/dirty state row corrupts silently: fail
-                            # loudly instead.
-                            raise RuntimeError(
-                                "mamba snapshot for prefix boundary "
-                                f"{num_local_computed_tokens} vanished before restore"
-                            )
+                    # Cache hit: restore the prefix snapshot into the fresh
+                    # row so the resumed prefill starts from the cached
+                    # recurrent state, before any forward reads the row.
+                    self._restore_mamba_hit(req, num_local_computed_tokens)
 
                 req.block_table = req_blocks
                 req.slot_mapping = slot_mapping
@@ -1099,6 +1054,27 @@ class Scheduler:
     def _on_mamba_snapshot_evicted(self, block_hash) -> int | None:
         """KV eviction hook: drop the snapshot for an evicted prefix."""
         return self.mamba_snapshot_pool.on_prefix_evicted(block_hash)
+
+    def _truncate_mamba_prefill_hit(self, request: InferenceRequest):
+        """Truncate a mamba request's KV prefix hit to the longest
+        snapshotted boundary.
+
+        Returns ``(block_table, num_local_computed_tokens)``; without a
+        snapshot manager (unsupported model) the hit is dropped entirely -
+        reusing KV with a zero state would silently corrupt generation."""
+        if self.enable_prefix_caching and self.mamba_snapshot_pool is not None:
+            return self.mamba_snapshot_pool.truncate_prefill_hit(
+                request, self.cache_manager
+            )
+        return [], 0
+
+    def _restore_mamba_hit(self, request, num_local_computed_tokens) -> None:
+        """Restore the boundary snapshot into the request's state row.
+
+        Must run in the step thread after the state row is allocated and
+        before any forward reads it."""
+        if self.mamba_snapshot_pool is not None:
+            self.mamba_snapshot_pool.restore_hit(request, num_local_computed_tokens)
 
     def _maybe_snapshot_mamba_state(
         self, request: InferenceRequest, num_computed_tokens: int

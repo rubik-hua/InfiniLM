@@ -21,6 +21,7 @@ from infinilm.config.engine_config import EngineConfig
 from infinilm.config.kv_transfer import KVTransferConfig
 from infinilm.infer_engine import model_uses_mamba_cache, read_hf_config
 from infinilm.kv_connector import KVConnectorFactory, KVConnectorRole
+from infinilm.llm.mamba_snapshot_pool import model_supports_state_snapshots
 from infinilm.llm.model_runner.model_runner import ModelRunner
 from infinilm.llm.request import (
     FinishReason,
@@ -117,6 +118,23 @@ class LLMEngine:
         self._async_abort_owner = False
         hf_config = read_hf_config(config.model_path)
         has_mamba_cache = model_uses_mamba_cache(hf_config)
+        if (
+            has_mamba_cache
+            and config.enable_prefix_caching
+            and not model_supports_state_snapshots(hf_config)
+        ):
+            # Pure mamba (or another recurrent model whose state the engine
+            # cannot copy) runs with prefix caching requested but unable to
+            # reuse anything: hits are dropped rather than restored from a
+            # zero state. Warn so the operator can disable the flag instead
+            # of paying hashing work for nothing.
+            logger.warning(
+                "Model %r uses a mamba-style cache without copyable "
+                "linear-attention state; prefix caching will not reuse "
+                "any blocks. Restart with --disable-prefix-caching to "
+                "skip the hashing overhead.",
+                hf_config.get("model_type"),
+            )
         if has_mamba_cache and config.draft_model_path is not None:
             # Speculative verify commits several accepted tokens in one
             # output step; the scheduler's mamba snapshots assume the state
@@ -210,9 +228,7 @@ class LLMEngine:
                 max_num_batched_tokens=max_num_batched_tokens,
                 connector=connector,
                 has_mamba_cache=has_mamba_cache,
-                has_linear_attention_layers=(
-                    "linear_attention" in (llm_config.get("layer_types") or [])
-                ),
+                has_linear_attention_layers=(model_supports_state_snapshots(hf_config)),
                 num_mamba_cache_blocks=num_mamba_cache_blocks,
                 enable_prefix_caching=config.enable_prefix_caching,
                 nsa_owner_pool_epoch=(

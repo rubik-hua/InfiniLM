@@ -19,8 +19,27 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+
+def model_supports_state_snapshots(hf_config: dict) -> bool:
+    """True when the model's linear-attention layers live in per-layer
+    ssm/conv pools the engine's COPY_MAMBA_STATE can copy.
+
+    Mirrors the C++ config handling: qwen3-next / qwen3.5 declare
+    ``layer_types`` directly, while kimi_k3 synthesizes them at runtime
+    from ``linear_attn_config.kda_layers`` (config.json carries only the
+    KDA layer indexes). A pure ``mamba`` model has neither and routes its
+    state through kv_cache_vec instead, so snapshots are unrecoverable.
+    """
+    cfg = hf_config.get("text_config", hf_config)
+    layer_types = cfg.get("layer_types") or []
+    linear_attn = cfg.get("linear_attn_config") or {}
+    return "linear_attention" in layer_types or bool(linear_attn.get("kda_layers"))
+
+
 # Snapshot slots reserved from the state pool tail, sized for a 27B
-# hybrid model with TP=8.
+# hybrid model with TP=8. The reservation is capped at pool size - 2
+# (zero-state row + at least one request row) by MambaSnapshotManager;
+# the MambaCacheManager reserves this many tail rows up front.
 DEFAULT_SNAPSHOT_SLOTS = 32
 
 
@@ -146,10 +165,40 @@ class MambaSnapshotManager:
                 reserved,
             )
 
-    @property
-    def active(self) -> bool:
-        """False when the state pool could not reserve any tail rows."""
-        return self.pool is not None
+    # Rows the MambaCacheManager must hold back at construction so the
+    # snapshot reservation can never starve request rows below the pool
+    # minimum; create() re-clamps against the same cap.
+    DEFAULT_RESERVATION_CAP = DEFAULT_SNAPSHOT_SLOTS
+
+    @classmethod
+    def create(
+        cls,
+        state_pool,
+        *,
+        enabled: bool,
+        supports_snapshots: bool,
+        copy_rows,
+        num_slots: int = DEFAULT_SNAPSHOT_SLOTS,
+        block_size: int = 1,
+    ):
+        """Build a manager, or None when snapshots cannot apply.
+
+        The reservation never starves request rows below the state pool's
+        own minimum: it scales down for small pools instead of failing
+        startup (that clamp is the single source of truth for sizing).
+        Disabled, unsupported, or zero-reservation inputs all yield None.
+        """
+        if not enabled or not supports_snapshots:
+            return None
+        num_slots = max(0, min(num_slots, state_pool.num_blocks - 2))
+        if num_slots == 0:
+            return None
+        return cls(
+            state_pool,
+            copy_rows=copy_rows,
+            num_slots=num_slots,
+            block_size=block_size,
+        )
 
     @property
     def reserved_rows(self) -> int:
@@ -205,7 +254,7 @@ class MambaSnapshotManager:
                 if self.pool.num_snapshots == 0:
                     logger.warning(
                         "Mamba state pool too small for prefix snapshots; "
-                        "prefix caching degrades to plain KV reuse"
+                        "prefix caching is disabled for mamba requests"
                     )
                 else:
                     logger.warning(
@@ -242,6 +291,60 @@ class MambaSnapshotManager:
         self._copy_rows(self._base_row + slot, request.mamba_cache_index)
         self.restores += 1
         return True
+
+    def truncate_prefill_hit(self, request, block_manager):
+        """Pin the longest cached KV prefix, then shrink the hit to the
+        longest snapshotted boundary.
+
+        Returns ``(block_table, num_local_computed_tokens)``. A mamba
+        request may only reuse a KV prefix up to a block boundary whose
+        recurrent state snapshot exists: boundaries without a snapshot
+        restore to a zero state, silently discarding the reused prefix's
+        recurrent context, so with no manager (unsupported model) the hit
+        is dropped entirely. Blocks released as the hit shrinks are freed
+        through the block manager; the surviving boundary stays pinned.
+        """
+        if self.pool is None:
+            return [], 0
+        block_table, _ = block_manager.get_computed_blocks(
+            request.block_hashes, request.get_prompt_length() - 1
+        )
+        keep = self.longest_snapshotted_prefix(request.block_hashes)
+        while len(block_table) > keep:
+            # Unpinned blocks are released as the hit boundary shrinks;
+            # re-pin on the final one.
+            block_manager.free_blocks([block_table.pop()])
+        if not block_table:
+            return [], 0
+        return block_table, len(block_table) * self.block_size
+
+    def restore_hit(self, request, num_local_computed_tokens):
+        """Restore the boundary snapshot into the request's state row.
+
+        Call after the request's mamba row is allocated (the copy
+        destination); the two-phase split exists because the scheduler
+        allocates KV blocks and the state row between hit resolution and
+        forward. A miss on a snapshotted boundary is a broken invariant -
+        the boundary block is pinned, so the eviction hook cannot have
+        fired - and raises rather than running with reused KV plus a
+        dirty state row.
+        """
+        if num_local_computed_tokens <= 0:
+            return
+        # The restored row must cover exactly the boundary hash's tokens:
+        # an unaligned count would key the restore to a boundary the row
+        # overshoots, double-counting the extra tokens downstream.
+        assert num_local_computed_tokens % self.block_size == 0, (
+            "mamba snapshot restore requires a block-aligned token count"
+        )
+        hit_hash = request.block_hashes[
+            num_local_computed_tokens // self.block_size - 1
+        ]
+        if not self.restore_into(hit_hash, request):
+            raise RuntimeError(
+                "mamba snapshot for prefix boundary "
+                f"{num_local_computed_tokens} vanished before restore"
+            )
 
     def on_prefix_evicted(self, block_hash) -> int | None:
         """Drop the snapshot for a hash whose KV blocks were all evicted;
