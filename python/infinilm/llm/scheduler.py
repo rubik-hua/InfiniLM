@@ -13,7 +13,10 @@ from typing import List, Optional
 import janus
 
 from infinilm.llm.cache_manager import BlockManager, MambaCacheManager
-from infinilm.llm.mamba_snapshot_pool import MambaSnapshotPool
+from infinilm.llm.mamba_snapshot_pool import (
+    DEFAULT_SNAPSHOT_SLOTS,
+    MambaSnapshotManager,
+)
 from infinilm.llm.nsa_paged_owner import OwnerClock, capture_owner_batch, claim_first
 from infinilm.llm.request import InferenceRequest, RequestStatus
 
@@ -157,9 +160,6 @@ class SpeculativeCacheOps:
 # Snapshot rows reserved from the tail of the mamba state pool. Each slot
 # holds one prefix's recurrent state across every linear-attention layer and
 # TP rank; 32 slots balance agent-style prefix reuse against ~75 MB per slot
-# on a 27B hybrid model with TP=8.
-MAMBA_SNAPSHOT_SLOTS = 32
-
 # Number of most-recent requests the logged prefix-cache hit rate
 # covers; matches the vLLM CachingMetrics default.
 PREFIX_HIT_RATE_WINDOW = 1000
@@ -205,6 +205,7 @@ class Scheduler:
         max_num_batched_tokens: int = 1024,
         connector=None,
         has_mamba_cache: bool = False,
+        has_linear_attention_layers: bool = False,
         num_mamba_cache_blocks: int | None = None,
         enable_prefix_caching: bool = True,
         nsa_owner_pool_epoch: int | None = None,
@@ -247,44 +248,52 @@ class Scheduler:
             ),
         )
         self.has_mamba_cache = has_mamba_cache
-        reserved_rows = 0
-        if has_mamba_cache and enable_prefix_caching:
-            # Never let the snapshot reservation starve request rows below
-            # the pool's own minimum: scale it down for small pools instead
-            # of failing startup.
-            pool_rows = num_mamba_cache_blocks or max(2, num_blocks // 4)
-            reserved_rows = max(0, min(MAMBA_SNAPSHOT_SLOTS, pool_rows - 2))
+        # Hybrid models (qwen3-next / qwen3.5 / kimi-k3) expose their
+        # linear-attention layers through config layer_types; a pure mamba
+        # model does not and cannot participate in state snapshots.
+        self._model_has_linear_attention_layers = bool(has_linear_attention_layers)
+        # Linear-attention state snapshots keyed by prefix block hash. A
+        # snapshot lets a later request with the same prefix start its
+        # prefill from the cached recurrent state instead of the zero
+        # state. Reserved rows live at the tail of the state pool; all
+        # mechanics (slot -> row conversion, warn-once, stats) live in
+        # MambaSnapshotManager. Only hybrid (qwen3-next style) models
+        # keep per-layer ssm/conv state pools the engine can copy; a pure
+        # `mamba` model routes its state through kv_cache_vec instead and
+        # COPY_MAMBA_STATE would copy zero layers, so snapshots there
+        # would be unrecoverable.
+        pool_rows = num_mamba_cache_blocks or max(2, num_blocks // 4)
+        # Never let the snapshot reservation starve request rows below
+        # the pool's own minimum: the manager scales it down for small
+        # pools instead of failing startup.
+        reserved_rows = (
+            max(0, min(DEFAULT_SNAPSHOT_SLOTS, pool_rows - 2))
+            if has_mamba_cache and enable_prefix_caching
+            else 0
+        )
         self.mamba_cache_manager = (
             MambaCacheManager(
-                num_mamba_cache_blocks or max(2, num_blocks // 4),
+                pool_rows,
                 reserved_tail_rows=reserved_rows,
             )
             if has_mamba_cache
             else None
         )
-        # Linear-attention state snapshots keyed by prefix block hash. A
-        # snapshot lets a later request with the same prefix start its
-        # prefill from the cached recurrent state instead of the zero
-        # state. Slots map to reserved rows at the tail of the state pool,
-        # so every TP rank copies the same row pair on its own device.
-        self.mamba_snapshot_pool = (
-            MambaSnapshotPool(reserved_rows)
-            if self.mamba_cache_manager is not None and enable_prefix_caching
-            else None
-        )
-        if (
-            has_mamba_cache
-            and enable_prefix_caching
-            and reserved_rows < MAMBA_SNAPSHOT_SLOTS
-        ):
-            logger.warning(
-                "Mamba state pool too small for %d snapshot slots; running with %d",
-                MAMBA_SNAPSHOT_SLOTS,
-                reserved_rows,
-            )
         # Engine callback copying state rows between mamba rows; injected
         # by the engine once the model is ready (None until then).
         self.mamba_state_copier = None
+        self.mamba_snapshot_pool = (
+            MambaSnapshotManager(
+                self.mamba_cache_manager,
+                copy_rows=self._copy_mamba_rows,
+                num_slots=reserved_rows,
+                block_size=block_size,
+            )
+            if self.mamba_cache_manager is not None
+            and enable_prefix_caching
+            and self._model_has_linear_attention_layers
+            else None
+        )
         if self.mamba_snapshot_pool is not None:
             self.cache_manager.snapshot_evict_hook = self._on_mamba_snapshot_evicted
         self.speculative_cache_ops = SpeculativeCacheOps(self)
@@ -294,10 +303,6 @@ class Scheduler:
         self._stats_last_log = time.monotonic()
         self._stats_prefill_tokens = 0
         self._stats_decode_tokens = 0
-        self._stats_mamba_snapshot_hits = 0
-        self._stats_mamba_snapshot_saves = 0
-        # Cleared when a snapshot slot frees; gates the one-time pool-full warning.
-        self._mamba_snapshot_pool_warned = False
         # Rolling prefix-cache hit-rate window (vLLM CachingMetrics-style):
         # per-request (prompt_length, hits) over the most recent N requests.
         self._prefix_query_requests = 0
@@ -649,10 +654,10 @@ class Scheduler:
                         # Truncate the hit to the longest block boundary
                         # covered by a recurrent state snapshot. Boundaries
                         # without a snapshot have a zero state on restore.
-                        while snapshot_block_table:
-                            hit_hash = req.block_hashes[len(snapshot_block_table) - 1]
-                            if hit_hash in self.mamba_snapshot_pool.hash_to_slot:
-                                break
+                        keep = self.mamba_snapshot_pool.longest_snapshotted_prefix(
+                            req.block_hashes
+                        )
+                        while len(snapshot_block_table) > keep:
                             # Unpinned blocks are released as the hit
                             # boundary shrinks; re-pin on the final one.
                             self.cache_manager.free_blocks([snapshot_block_table.pop()])
@@ -789,16 +794,21 @@ class Scheduler:
                         hit_hash = req.block_hashes[
                             num_local_computed_tokens // self.block_size - 1
                         ]
-                        if (
-                            self.mamba_snapshot_pool.restore(
-                                hit_hash,
-                                self._make_snapshot_copy_fn(
-                                    req.mamba_cache_index, restore=True
-                                ),
+                        if not self.mamba_snapshot_pool.restore_into(hit_hash, req):
+                            # Unreachable while the hit boundary is pinned
+                            # (pinning keeps the evict hook silent), but if
+                            # it ever happens, running with reused KV plus a
+                            # zero/dirty state row corrupts silently: fail
+                            # loudly instead.
+                            # Unreachable while the hit boundary is pinned
+                            # (pinning keeps the evict hook silent), but if
+                            # it ever happens, running with reused KV plus a
+                            # zero/dirty state row corrupts silently: fail
+                            # loudly instead.
+                            raise RuntimeError(
+                                "mamba snapshot for prefix boundary "
+                                f"{num_local_computed_tokens} vanished before restore"
                             )
-                            is not None
-                        ):
-                            self._stats_mamba_snapshot_hits += 1
 
                 req.block_table = req_blocks
                 req.slot_mapping = slot_mapping
@@ -1075,33 +1085,20 @@ class Scheduler:
             request.num_local_cached_tokens = request.num_computed_tokens
         self.finished_receiving_kv_req_ids.discard(request.request_id)
 
-    def _on_mamba_snapshot_evicted(self, block_hash) -> int | None:
-        """Drop the snapshot for an evicted prefix hash and re-arm the
-        pool-full warning if the eviction freed a slot."""
-        slot = self.mamba_snapshot_pool.evict_for_hash(block_hash)
-        if slot is not None:
-            self._mamba_snapshot_pool_warned = False
-        return slot
-
-    def _make_snapshot_copy_fn(self, mamba_cache_index: int, restore: bool = False):
-        """Build a snapshot save/restore callback for one state row.
+    def _copy_mamba_rows(self, src_row: int, dst_row: int) -> None:
+        """Copy one state pool row pair through the engine.
 
         Row copies fan out through the engine: each TP rank holds a shard
         of the state heads on its own device and copies the same row pair
-        locally, so no device tensors cross into the scheduler.
+        locally, so no device tensors cross into the scheduler. Row
+        indexing (including the snapshot tail-row conversion) is the
+        MambaSnapshotManager's contract; this callback only forwards
+        copy_mamba_state(src, dst)."""
+        self.mamba_state_copier(src_row, dst_row)
 
-        save copies the request row into the snapshot slot (row -> slot);
-        restore copies the snapshot back into the request row
-        (slot -> row). The engine signature is copy_mamba_state(src, dst).
-        """
-
-        def copy_row_fn(snapshot_slot: int):
-            if restore:
-                self.mamba_state_copier(snapshot_slot, mamba_cache_index)
-            else:
-                self.mamba_state_copier(mamba_cache_index, snapshot_slot)
-
-        return copy_row_fn
+    def _on_mamba_snapshot_evicted(self, block_hash) -> int | None:
+        """KV eviction hook: drop the snapshot for an evicted prefix."""
+        return self.mamba_snapshot_pool.on_prefix_evicted(block_hash)
 
     def _maybe_snapshot_mamba_state(
         self, request: InferenceRequest, num_computed_tokens: int
@@ -1111,46 +1108,9 @@ class Scheduler:
         row stays owned by the request until it finishes."""
         if self.mamba_snapshot_pool is None:
             return
-        boundary_blocks = num_computed_tokens // self.block_size
-        # The state row covers num_computed_tokens, but the boundary hash
-        # only claims boundary_blocks * block_size tokens (the hash chain
-        # holds full blocks only). Storing a row that covers more than its
-        # key would poison the snapshot: a later request restoring it would
-        # double-count the tokens past the boundary in its recurrent state
-        # while its attention KV is correct, so only aligned commits - where
-        # the row content and the boundary coincide exactly - may snapshot.
-        if num_computed_tokens != boundary_blocks * self.block_size:
-            return
-        if boundary_blocks == 0 or request.mamba_cache_index is None:
-            return
-        boundary_hash = request.block_hashes[boundary_blocks - 1]
-        # The first snapshot for a prefix wins; later duplicates add nothing.
-        if boundary_hash in self.mamba_snapshot_pool.hash_to_slot:
-            return
-        if self.mamba_snapshot_pool.get_num_free_slots() == 0:
-            # Evictions only free slots when whole prefixes leave the KV
-            # cache, so a full pool silently disables new snapshots. Warn
-            # once per full episode; the flag clears when a slot frees.
-            if not self._mamba_snapshot_pool_warned:
-                if self.mamba_snapshot_pool.num_snapshots == 0:
-                    logger.warning(
-                        "Mamba state pool too small for prefix snapshots; "
-                        "prefix caching degrades to plain KV reuse"
-                    )
-                else:
-                    logger.warning(
-                        "Mamba snapshot pool is full (%d slots); new prefixes "
-                        "will not be cached until old prefixes are evicted",
-                        self.mamba_snapshot_pool.num_snapshots,
-                    )
-                self._mamba_snapshot_pool_warned = True
-            return
-        slot = self.mamba_snapshot_pool.save(
-            boundary_hash,
-            self._make_snapshot_copy_fn(request.mamba_cache_index),
+        self.mamba_snapshot_pool.save_at_boundary(
+            request, num_computed_tokens, request.block_hashes
         )
-        if slot is not None:
-            self._stats_mamba_snapshot_saves += 1
 
     def complete_requests(self, requests: List[InferenceRequest]):
         """Handle completed requests and free their blocks."""
@@ -1565,20 +1525,21 @@ class Scheduler:
                 "Prefix cache hit rate: %.2f%%"
                 % (100.0 * self._prefix_query_hit / max(1, self._prefix_query_total))
             )
-        if self.mamba_snapshot_pool is not None:
-            parts.append(
-                "Mamba snapshots: %d saved, %d restored, %d slots free"
-                % (
-                    self._stats_mamba_snapshot_saves,
-                    self._stats_mamba_snapshot_hits,
-                    self.mamba_snapshot_pool.get_num_free_slots(),
-                )
-            )
+        snapshot_line = (
+            self.mamba_snapshot_pool.stats_line()
+            if self.mamba_snapshot_pool is not None
+            else None
+        )
+        if snapshot_line is not None:
+            parts.append("Mamba snapshots: " + snapshot_line)
         logger.info(" | ".join(parts))
         self._stats_prefill_tokens = 0
         self._stats_decode_tokens = 0
-        self._stats_mamba_snapshot_hits = 0
-        self._stats_mamba_snapshot_saves = 0
+        if self.mamba_snapshot_pool is not None:
+            self.mamba_snapshot_pool.reset_stats()
+        # Idle gate only: without this reset the first request suppresses
+        # the quiet branch forever and an idle server logs every 10s.
+        self._prefix_query_requests = 0
 
     def _record_prefix_query(self, prompt_length: int, num_hits: int) -> None:
         """Aggregate one request's prefix-cache lookup into the rolling

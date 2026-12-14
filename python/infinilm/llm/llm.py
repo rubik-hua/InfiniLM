@@ -210,6 +210,9 @@ class LLMEngine:
                 max_num_batched_tokens=max_num_batched_tokens,
                 connector=connector,
                 has_mamba_cache=has_mamba_cache,
+                has_linear_attention_layers=(
+                    "linear_attention" in (llm_config.get("layer_types") or [])
+                ),
                 num_mamba_cache_blocks=num_mamba_cache_blocks,
                 enable_prefix_caching=config.enable_prefix_caching,
                 nsa_owner_pool_epoch=(
@@ -246,12 +249,13 @@ class LLMEngine:
         )
 
     def _bind_mamba_state_copier(self):
-        """Give the scheduler a callback that copies mamba state rows.
+        """Give the scheduler the engine row-copy callback.
 
         Snapshots save/restore one state pool row per layer through the
         engine: each TP rank holds a shard of the state heads on its own
-        device and copies the same row pair locally.
-        """
+        device and copies the same row pair locally. Row indexing (the
+        snapshot tail-row conversion) lives in the scheduler's snapshot
+        manager; the callback is copy_mamba_state(src_row, dst_row)."""
         self.scheduler.mamba_state_copier = (
             self.model_runner.model_engine.copy_mamba_state
         )
@@ -259,6 +263,24 @@ class LLMEngine:
     def add_request(self, request: InferenceRequest):
         """Add a request to the scheduler."""
         self.scheduler.add_request(request)
+
+    def check_request_budget(self, prompt_len: int, max_tokens: int) -> None:
+        """Reject requests whose worst case can never be admitted (the
+        paged cache has no preemption). Shared by the offline path so
+        LLM.generate fails fast with the same vLLM-style error."""
+        max_request_tokens = getattr(self, "_max_request_tokens", None)
+        if (
+            max_request_tokens is not None
+            and prompt_len + max_tokens > max_request_tokens
+        ):
+            raise ValueError(
+                f"This model's maximum context length is "
+                f"{max_request_tokens} tokens. However, you requested "
+                f"{prompt_len} input tokens plus "
+                f"{max_tokens} output tokens "
+                f"({prompt_len + max_tokens} in total), which exceeds the limit. "
+                f"Please reduce the length of the input prompt or max_tokens."
+            )
 
     def close(self):
         self.model_runner.close()
@@ -739,6 +761,11 @@ class LLM:
                 has_multimodal_inputs=has_multimodal_inputs,
                 sampling_params=sampling_params,
                 eos_token_ids=self.engine.eos_token_ids,
+            )
+            # Offline path enforces the same admission budget as the server:
+            # a doomed request should fail fast, not hang the generate loop.
+            self.engine.check_request_budget(
+                len(prompt_token_ids), sampling_params.max_tokens
             )
             requests.append(req)
             self.engine.add_request(req)
@@ -1237,20 +1264,11 @@ class AsyncLLMEngine:
         # (prompt + max_tokens) exceeds the pool or the model context would
         # either hang in the waiting queue forever or exhaust the cache
         # mid-decode and take the engine down. vLLM-style client error: the
-        # server layer maps ValueError to HTTP 400.
-        max_request_tokens = getattr(self, "_max_request_tokens", None)
-        if max_request_tokens is not None:
-            prompt_len = len(prompt_token_ids)
-            budget = prompt_len + sampling_params.max_tokens
-            if budget > max_request_tokens:
-                raise ValueError(
-                    f"This model's maximum context length is "
-                    f"{max_request_tokens} tokens. However, you requested "
-                    f"{prompt_len} input tokens plus "
-                    f"{sampling_params.max_tokens} output tokens "
-                    f"({budget} in total), which exceeds the limit. Please "
-                    f"reduce the length of the input prompt or max_tokens."
-                )
+        # server layer maps ValueError to HTTP 400. The budget lives on the
+        # inner engine (composition, not inheritance): read self.engine.
+        self.engine.check_request_budget(
+            len(prompt_token_ids), sampling_params.max_tokens
+        )
 
         request = InferenceRequest(
             request_id=request_id,
