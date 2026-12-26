@@ -229,6 +229,7 @@ class InferEngine(_infinilm.InferEngine):
         moe_ep_backend="disabled",
         moe_ep_size=1,
         pre_transpose=False,
+        dtype=None,
     ):
         self.hf_config = read_hf_config(model_path)
         self.hf_generation_config = read_hf_generation_config(model_path)
@@ -254,6 +255,16 @@ class InferEngine(_infinilm.InferEngine):
             distributed_config.moe_ep_backend = moe_ep_backend
             distributed_config.moe_ep_size = moe_ep_size
 
+        if dtype is not None:
+            # Runtime dtype override: rewrite the config-derived dtype so the
+            # C++ engine, weight loader and caches all agree on it.
+            dtype_name = dtype if isinstance(dtype, str) else str(dtype)
+            self.hf_config["torch_dtype"] = dtype_name
+            self.hf_config["dtype"] = dtype_name
+            tc = self.hf_config.get("text_config")
+            if isinstance(tc, dict):
+                tc["torch_dtype"] = dtype_name
+                tc["dtype"] = dtype_name
         hf_config_str = json.dumps(self.hf_config)
         super().__init__(
             hf_config_str,

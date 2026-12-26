@@ -93,8 +93,31 @@ class ModelRunner:
         self.model_engine = InferEngine(
             model_path=config.model_path,
             device=self.device,
+            dtype=config.dtype,
+            # Kunlun BKCL p2p requires every rank to see all peer devices, so
+            # ranks cannot isolate themselves via XPU_VISIBLE_DEVICES; give
+            # each PP rank its own physical device instead: stage k takes the
+            # contiguous device block [k * tp_size, (k+1) * tp_size). The
+            # global device numbering assumes a SINGLE node — cross-node PP
+            # restarts device numbering per node, so stage>0 ranks there
+            # would request out-of-range ids; that topology needs explicit
+            # tp_device_ids plumbed from the launcher before it is legal.
             distributed_config=DistConfig(
-                config.tensor_parallel_size,
+                tp_device_ids=[
+                    config.pipeline_parallel_stage * config.tensor_parallel_size + i
+                    for i in range(config.tensor_parallel_size)
+                ]
+                if infinicore.ccl_requires_full_peer_device_visibility()
+                and config.pipeline_parallel_size > 1
+                else None,
+                tp_size=(
+                    config.tensor_parallel_size
+                    if not (
+                        infinicore.ccl_requires_full_peer_device_visibility()
+                        and config.pipeline_parallel_size > 1
+                    )
+                    else None
+                ),
                 moe_ep_backend=config.moe_ep_backend,
                 moe_ep_size=config.moe_ep_size,
                 pp_size=config.pipeline_parallel_size,
@@ -203,6 +226,7 @@ class ModelRunner:
             "cuda",
             "hygon",
             "iluvatar",
+            "kunlun",
             "metax",
             "mlu",
             "musa",
@@ -222,13 +246,24 @@ class ModelRunner:
             "bfloat16": infinicore.bfloat16,
         }
 
-        if self.config.dtype not in dtype_map:
+        dtype_name = self.config.dtype
+        if dtype_name is None:
+            hf_config = read_hf_config(self.config.model_path)
+            text_config = hf_config.get("text_config", {})
+            dtype_name = (
+                hf_config.get("torch_dtype")
+                or hf_config.get("dtype")
+                or (text_config.get("torch_dtype") if isinstance(text_config, dict) else None)
+                or (text_config.get("dtype") if isinstance(text_config, dict) else None)
+                or "float16"
+            )
+        if dtype_name not in dtype_map:
             raise ValueError(
-                f"Unsupported dtype: '{self.config.dtype}'. "
+                f"Unsupported dtype: '{dtype_name}'. "
                 f"Supported dtypes: {list(dtype_map.keys())}"
             )
 
-        self.dtype = dtype_map[self.config.dtype]
+        self.dtype = dtype_map[dtype_name]
 
     def execute_model(self, scheduler_output) -> ModelRunnerOutput:
         requests = tuple(scheduler_output.scheduled_requests)

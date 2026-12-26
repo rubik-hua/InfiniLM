@@ -16,10 +16,10 @@ void detail::apply_output_gate(infinilm::runtime::Runtime &runtime,
                                const infinilm::runtime::Tensor &gate,
                                bool view_sigmoid_output) {
     const auto sigmoid = [&]() {
-        auto packed_gate = gate->contiguous(runtime);
+        // Sigmoid supports strided inputs; skip the contiguous copy.
         auto ops_output = infinilm::runtime::Tensor::empty(runtime, gate->shape(), gate->dtype());
         infinilm::execution::submit<infini::ops::Sigmoid>(
-            runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), packed_gate, ops_output);
+            runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()), gate, ops_output);
         INFINILM_TRACE_OP(Sigmoid, ops_output);
         return ops_output;
     };

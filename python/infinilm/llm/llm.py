@@ -682,7 +682,7 @@ class LLM:
         draft_model_path: Optional[str] = None,
         num_draft_tokens: int = 4,
         device: str = "cuda",
-        dtype: str = "float16",
+        dtype: Optional[str] = None,
         tensor_parallel_size: int = 1,
         pipeline_parallel_size: int = 1,
         pipeline_parallel_stage: int = 0,
@@ -715,7 +715,8 @@ class LLM:
         Args:
             model_path: Path to the model directory.
             device: Device type ('cpu', 'cuda', 'mlu', 'moore').
-            dtype: Data type ('float16', 'bfloat16', 'float32').
+            dtype: Optional weight/activation dtype override ('float16',
+                'bfloat16', 'float32'); None keeps the model config dtype.
             tensor_parallel_size: Number of devices for tensor parallelism.
             cache_type: Cache type ('paged' or 'static').
             max_batch_size: Maximum batch size (only for paged cache).

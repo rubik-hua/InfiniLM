@@ -13,7 +13,8 @@ class EngineConfig:
         draft_model_path: Optional Eagle/MTP draft model directory.
         num_draft_tokens: Number of Eagle draft tokens to verify per step.
         device: Device type string ('cpu', 'cuda', 'mlu', etc.).
-        dtype: Data type string ('float16', 'bfloat16', 'float32').
+        dtype: Optional dtype override ('float16', 'bfloat16', 'float32').
+            None uses the model config.json dtype.
         tensor_parallel_size: Number of devices for tensor parallelism.
         pipeline_parallel_size: Number of pipeline stages.
         pipeline_parallel_stage: Pipeline stage index for this engine.
@@ -43,7 +44,7 @@ class EngineConfig:
     draft_model_path: Optional[str] = None
     num_draft_tokens: int = 4
     device: str = "cuda"
-    dtype: str = "float16"
+    dtype: Optional[str] = None
     tensor_parallel_size: int = 1
     pipeline_parallel_size: int = 1
     pipeline_parallel_stage: int = 0
