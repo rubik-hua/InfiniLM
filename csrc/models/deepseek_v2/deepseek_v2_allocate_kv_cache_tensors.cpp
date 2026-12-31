@@ -67,7 +67,14 @@ std::vector<infinilm::runtime::Tensor> deepseek_v2_allocate_kv_cache_tensors(
             if (nullptr == paged_kv_cache_config) {
                 throw std::runtime_error("infinilm::models::deepseek_v2::deepseek_v2_allocate_kv_cache_tensors: invalid paged kv cache config type");
             }
-            const size_t mla_cache_dim = mla_head_dim + kv_lora_rank;
+            // MetaX supports aliasing the MLA value latent into the first
+            // kv_lora_rank dims of the key latent (halves the fused cache from
+            // 1088 to 576 dims). Keep the original layout on other backends so
+            // their KV-cache/attention providers are unchanged.
+            const bool shared_latent_cache =
+                runtime.device().type() == infinilm::runtime::Device::Type::kMetax;
+            const size_t mla_cache_dim =
+                shared_latent_cache ? mla_head_dim : (mla_head_dim + kv_lora_rank);
             kv_cache_vec.reserve(num_hidden_layers);
             for (size_t layer_idx = 0; layer_idx < num_hidden_layers; ++layer_idx) {
                 kv_cache = infinilm::runtime::Tensor::empty(

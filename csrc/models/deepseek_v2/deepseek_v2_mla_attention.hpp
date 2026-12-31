@@ -25,6 +25,8 @@ public:
                                       const infinilm::runtime::Tensor &hidden_states,
                                       infinilm::global_state::ForwardContext &forward_context) const;
 
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
 private:
     infinilm::runtime::Tensor forward_static_(const infinilm::runtime::Tensor &positions,
                                               const infinilm::runtime::Tensor &hidden_states,
@@ -35,6 +37,8 @@ private:
     infinilm::runtime::Tensor position_ids_for_rope_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &position_ids) const;
     infinilm::runtime::Tensor kv_b_weight_3d_() const;
     infinilm::runtime::Tensor project_q_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
+    infinilm::runtime::Tensor project_q_from_lora_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q_lora) const;
+    infinilm::runtime::Tensor forward_qkv_a_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
     infinilm::runtime::Tensor project_q_nope_to_latent_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q_nope) const;
     infinilm::runtime::Tensor project_latent_to_value_(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &attn_output,
                                                        size_t batch_size,
@@ -58,6 +62,11 @@ private:
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> q_a_proj_;
     std::shared_ptr<infinilm::layers::RMSNorm> q_a_layernorm_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_b_proj_;
+    // Fused W8A8 projection for q_a_proj and kv_a_proj_with_mqa (same input).
+    bool fused_qkv_a_{false};
+    bool model_quantization_w8a8_{false};
+    infinilm::runtime::Tensor fused_qkv_a_weight_;
+    infinilm::runtime::Tensor fused_qkv_a_scale_;
     std::shared_ptr<infinilm::layers::linear::ColumnParallelLinear> q_proj_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> kv_a_proj_with_mqa_;
     std::shared_ptr<infinilm::layers::RMSNorm> kv_a_layernorm_;
@@ -66,6 +75,11 @@ private:
 
     std::shared_ptr<infinilm::layers::RoPE> rotary_emb_;
     std::shared_ptr<infinilm::layers::attention::AttentionLayer> latent_attn_;
+    // Weight-absorption matrices cached once after loading:
+    //   w_uk_t_ [heads, qk_nope_head_dim, kv_lora_rank]
+    //   w_uv_   [heads, kv_lora_rank, v_head_dim]
+    infinilm::runtime::Tensor w_uk_t_;
+    infinilm::runtime::Tensor w_uv_;
     infinilm::weights::Weight kv_cache_k_scale_;
     infinilm::weights::Weight kv_cache_v_scale_;
 };

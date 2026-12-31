@@ -42,6 +42,10 @@ public:
     // Accessors for parameters (backward compatible)
     infinilm::runtime::Tensor weight() const;
     infinilm::runtime::Tensor bias() const;
+    infinilm::runtime::Tensor parameter(const std::string &name) const;
+    // Release the layer's parameter storage after a model-level post-load
+    // transformation has copied the data elsewhere.
+    void release_weights();
 
     std::shared_ptr<infinilm::quantization::BaseQuantization> get_quantization() const { return quantization_; }
     void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;

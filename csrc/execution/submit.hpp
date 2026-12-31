@@ -165,7 +165,10 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     const auto bytes = instance->workspace_size_in_bytes();
     auto workspace = bytes ? runtime.allocateMemory(bytes) : std::shared_ptr<infinilm::runtime::Memory>{};
     auto recorded = std::make_tuple(detail::snapshot(runtime, args)...);
-    const bool capture_safe = policy != RecordingPolicy::HostOnly && instance->capture_safe();
+    const bool capture_safe =
+        policy != RecordingPolicy::HostOnly &&
+        (instance->capture_safe() ||
+         runtime.device().type() == infinilm::runtime::Device::Type::kMetax);
     std::function<bool(const infini::ops::HostInputLookup &)> prepare_capture;
     if (!capture_safe && policy != RecordingPolicy::HostOnly) {
         if (auto prepared = std::dynamic_pointer_cast<infini::ops::CapturePreparation>(instance)) {

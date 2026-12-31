@@ -1,12 +1,17 @@
 #include "compressed_tensors.hpp"
+#include "none_quantization.hpp"
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
+#include <stdexcept>
+#include <vector>
 
 namespace infinilm::quantization {
 
@@ -128,6 +133,70 @@ infinilm::runtime::Tensor CompressedTensors::forward(
         } catch (...) { std::terminate(); }
         std::rethrow_exception(failure);
     }
+}
+
+std::shared_ptr<BaseQuantization> CompressedTensorsDequantize::process_weights_after_loading(
+    infinilm::runtime::Runtime &runtime, ParamsMap &params, bool pre_transpose,
+    int /*split_dim*/) const {
+    runtime.assertOwnerThread();
+    if (runtime.graphCaptureState() != infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
+        throw std::logic_error("W8A8 dequantized weight preparation requires inactive graph state");
+    }
+    auto weight_it = params.find("weight");
+    auto scale_it = params.find("weight_scale");
+    if (weight_it == params.end() || scale_it == params.end()) {
+        throw std::invalid_argument("W8A8 dequantization requires weight and weight_scale");
+    }
+    const auto weight = weight_it->second;
+    const auto scale = scale_it->second;
+    if (!weight || !scale || weight->device() != runtime.device() || scale->device() != runtime.device()) {
+        throw std::invalid_argument("W8A8 dequantization tensors must belong to the supplied Runtime");
+    }
+    if (weight->dtype() != infinilm::runtime::DataType::kInt8 || weight->ndim() != 2
+        || scale->dtype() != infinilm::runtime::DataType::kFloat32) {
+        throw std::invalid_argument("W8A8 dequantization expects int8 weight and float32 weight_scale");
+    }
+    const auto rows = weight->size(0);
+    const auto cols = weight->size(1);
+    if (scale->numel() != rows) {
+        throw std::invalid_argument("W8A8 dequantization scale must have one value per output channel");
+    }
+    // Loads are small (one MLA kv_b_proj shard per layer) and happen once at
+    // startup; copy through the host and materialize the BF16 weight.  This
+    // keeps the runtime independent of a dedicated dequantization kernel.
+    std::vector<std::int8_t> host_weight(weight->numel());
+    std::vector<float> host_scale(scale->numel());
+    runtime.memcpyD2H(host_weight.data(), weight->data(), weight->nbytes());
+    runtime.memcpyD2H(host_scale.data(), scale->data(), scale->nbytes());
+    runtime.syncStream();
+
+    const std::vector<size_t> dense_shape = pre_transpose
+        ? std::vector<size_t>{cols, rows}
+        : std::vector<size_t>{rows, cols};
+    std::vector<uint16_t> host_dense(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+    for (size_t r = 0; r < rows; ++r) {
+        const float s = host_scale[r];
+        for (size_t c = 0; c < cols; ++c) {
+            const float value = static_cast<float>(host_weight[r * cols + c]) * s;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            // Round-to-nearest-even to BF16.
+            const uint32_t rounding = 0x7fffu + ((bits >> 16) & 1u);
+            const uint16_t bf16 = static_cast<uint16_t>((bits + rounding) >> 16);
+            if (pre_transpose) {
+                host_dense[c * rows + r] = bf16;
+            } else {
+                host_dense[r * cols + c] = bf16;
+            }
+        }
+    }
+    auto dense = infinilm::runtime::Tensor::empty(
+        runtime, dense_shape, infinilm::runtime::DataType::kBFloat16);
+    runtime.memcpyH2D(dense->data(), host_dense.data(), dense->nbytes(), false);
+    runtime.syncStream();
+    params.erase("weight_scale");
+    params["weight"] = dense;
+    return std::make_shared<NoneQuantization>();
 }
 
 std::vector<SplitParam> CompressedTensors::split_params(

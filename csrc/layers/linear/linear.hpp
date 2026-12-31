@@ -57,6 +57,10 @@ public:
                       infinicclComm_t communicator = nullptr);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
+    // Compute this rank's local shard without the row-parallel allreduce.
+    // Used when callers merge multiple partial sums (shared + routed experts)
+    // into a single collective.
+    infinilm::runtime::Tensor forward_no_allreduce(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
 
 protected:
     infinilm::runtime::Size tp_rank_ = 0;

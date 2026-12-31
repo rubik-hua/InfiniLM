@@ -39,6 +39,11 @@ public:
                           const layers::moe::EPConfig &ep_config,
                           bool use_mla);
 
+    bool supports_kv_only_prepare() const override {
+        return paged_prepare_enabled_ &&
+               dynamic_cast<const cache::PagedKVCacheConfig *>(get_cache_config()) != nullptr;
+    }
+
     Output forward(const Input &input, infinilm::global_state::ForwardContext &forward_context) const override;
 
     void reset_cache(const cache::CacheConfig *cache_config,
@@ -48,6 +53,7 @@ public:
 
 private:
     bool use_mla_;
+    bool paged_prepare_enabled_{false};
     std::shared_ptr<DeepseekV2Model> model_;
     std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
 };

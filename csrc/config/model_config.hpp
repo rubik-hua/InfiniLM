@@ -87,7 +87,16 @@ public:
     size_t get_rotary_dim() const;
 
     QuantConfig get_quant_config() const {
-        QuantConfig config(config_json.value("quantization_config", nlohmann::json{}));
+        // Standard compressed-tensors checkpoints (including MetaX llmc output)
+        // store the config under "compression_config", while several other
+        // quantizers use "quantization_config". Accept either spelling.
+        nlohmann::json quant_json = nlohmann::json{};
+        if (config_json.contains("quantization_config") && !config_json.at("quantization_config").is_null()) {
+            quant_json = config_json.at("quantization_config");
+        } else if (config_json.contains("compression_config") && !config_json.at("compression_config").is_null()) {
+            quant_json = config_json.at("compression_config");
+        }
+        QuantConfig config(quant_json);
         if (kv_cache_dtype_) {
             config.set_kv_quant_scheme(*kv_cache_dtype_);
         }

@@ -122,6 +122,13 @@ DeepseekV2Experts::DeepseekV2Experts(infinilm::runtime::Runtime &runtime,
         moe_intermediate_size_ = model_config->get<size_t>("moe_intermediate_size");
         num_experts_ = model_config->get<size_t>("num_experts");
         num_experts_per_tok_ = model_config->get<size_t>("num_experts_per_tok");
+        // The fused W8A8 DeepseekMoeQuant provider is MetaX-only today.
+        // Keep the pre-existing per-expert quantized linear path on other
+        // devices/schemes so their behavior stays unchanged.
+        experts_quantized_ =
+            runtime.device().type() == infinilm::runtime::Device::Type::kMetax &&
+            model_config->get_quant_scheme() ==
+                infinilm::quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8;
         if (!num_experts_ || !num_experts_per_tok_ || num_experts_per_tok_ > num_experts_) {
             throw std::invalid_argument("Deepseek experts/topk geometry is invalid");
         }
@@ -217,14 +224,129 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward_cpu_routed_(infinilm::runti
     return final_hidden_states;
 }
 
+void DeepseekV2Experts::process_weights_after_loading(infinilm::runtime::Runtime &runtime,
+                                                      bool pre_transpose) {
+    if (!experts_quantized_ || packed_weights_ready_) {
+        return;
+    }
+    runtime.assertOwnerThread();
+    if (pre_transpose) {
+        throw std::logic_error("DeepseekV2Experts W8A8 packing requires pre_transpose=false");
+    }
+    using Tensor = infinilm::runtime::Tensor;
+    const size_t num_experts = num_experts_;
+    const size_t inter = local_moe_intermediate_size_;
+    const size_t hidden = hidden_size_;
+    if (experts_.size() != num_experts || num_experts == 0 || inter == 0 || hidden == 0) {
+        throw std::logic_error("DeepseekV2Experts W8A8 packing geometry is invalid");
+    }
+    // Pack each expert's gate/up/down quantized weights and per-channel scales
+    // into the grouped layouts consumed by the fused MoE provider.  Old expert
+    // tensors are released after the layer copy completes so peak memory only
+    // grows by one layer.
+    w13_ = Tensor::empty(runtime, {num_experts, 2 * inter, hidden},
+                         infinilm::runtime::DataType::kInt8);
+    w13_scale_ = Tensor::empty(runtime, {num_experts, 2 * inter},
+                               infinilm::runtime::DataType::kFloat32);
+    w2_ = Tensor::empty(runtime, {num_experts, hidden, inter},
+                        infinilm::runtime::DataType::kInt8);
+    w2_scale_ = Tensor::empty(runtime, {num_experts, hidden},
+                              infinilm::runtime::DataType::kFloat32);
+    for (size_t e = 0; e < num_experts; ++e) {
+        auto &expert = experts_[e];
+        auto gate_w = expert->gate_weight();
+        auto up_w = expert->up_weight();
+        auto down_w = expert->down_weight();
+        auto gate_s = expert->gate_scale();
+        auto up_s = expert->up_scale();
+        auto down_s = expert->down_scale();
+        if (!gate_w || !up_w || !down_w || !gate_s || !up_s || !down_s
+            || gate_w->dtype() != infinilm::runtime::DataType::kInt8
+            || up_w->dtype() != infinilm::runtime::DataType::kInt8
+            || down_w->dtype() != infinilm::runtime::DataType::kInt8
+            || gate_s->dtype() != infinilm::runtime::DataType::kFloat32
+            || up_s->dtype() != infinilm::runtime::DataType::kFloat32
+            || down_s->dtype() != infinilm::runtime::DataType::kFloat32
+            || gate_w->shape() != infinilm::runtime::Shape{inter, hidden}
+            || up_w->shape() != infinilm::runtime::Shape{inter, hidden}
+            || down_w->shape() != infinilm::runtime::Shape{hidden, inter}
+            || gate_s->shape() != infinilm::runtime::Shape{inter, 1}
+            || up_s->shape() != infinilm::runtime::Shape{inter, 1}
+            || down_s->shape() != infinilm::runtime::Shape{hidden, 1}) {
+            throw std::runtime_error("DeepseekV2Experts W8A8 expert parameter layout mismatch");
+        }
+        auto w13_e = w13_->narrow({{0, e, 1}})->view({2 * inter, hidden});
+        w13_e->narrow({{0, 0, inter}})->copy_from(runtime, gate_w);
+        w13_e->narrow({{0, inter, inter}})->copy_from(runtime, up_w);
+        auto s13_e = w13_scale_->narrow({{0, e, 1}})->view({2 * inter});
+        s13_e->narrow({{0, 0, inter}})->copy_from(runtime, gate_s->view({inter}));
+        s13_e->narrow({{0, inter, inter}})->copy_from(runtime, up_s->view({inter}));
+        w2_->narrow({{0, e, 1}})->view({hidden, inter})->copy_from(runtime, down_w);
+        w2_scale_->narrow({{0, e, 1}})->view({hidden})->copy_from(runtime, down_s->view({hidden}));
+    }
+    runtime.syncStream();
+    for (size_t e = 0; e < num_experts; ++e) {
+        experts_[e]->release_weights();
+    }
+    experts_.clear();
+    gate_weights_.clear();
+    up_weights_.clear();
+    down_weights_.clear();
+    child_weights_.clear();
+    packed_weights_ready_ = true;
+}
+
+bool DeepseekV2Experts::can_merge_allreduce(
+    infinilm::runtime::Device::Type device_type,
+    infinilm::runtime::DataType dtype) const {
+    if (experts_quantized_) {
+        return true;
+    }
+    return supports_fused_deepseek_moe(device_type) &&
+           (dtype == infinilm::runtime::DataType::kBFloat16 ||
+            dtype == infinilm::runtime::DataType::kFloat16);
+}
+
 infinilm::runtime::Tensor DeepseekV2Experts::forward(infinilm::runtime::Runtime &runtime,
                                                      const infinilm::runtime::Tensor &hidden_states,
                                                      const infinilm::runtime::Tensor &top_k_index,
                                                      const infinilm::runtime::Tensor &top_k_weights) const {
+    return forward_impl_(runtime, hidden_states, top_k_index, top_k_weights, true);
+}
+
+infinilm::runtime::Tensor DeepseekV2Experts::forward_no_allreduce(infinilm::runtime::Runtime &runtime,
+                                                                  const infinilm::runtime::Tensor &hidden_states,
+                                                                  const infinilm::runtime::Tensor &top_k_index,
+                                                                  const infinilm::runtime::Tensor &top_k_weights) const {
+    return forward_impl_(runtime, hidden_states, top_k_index, top_k_weights, false);
+}
+
+infinilm::runtime::Tensor DeepseekV2Experts::forward_impl_(infinilm::runtime::Runtime &runtime,
+                                                           const infinilm::runtime::Tensor &hidden_states,
+                                                           const infinilm::runtime::Tensor &top_k_index,
+                                                           const infinilm::runtime::Tensor &top_k_weights,
+                                                           bool apply_allreduce) const {
     runtime.assertOwnerThread();
     ASSERT(hidden_states->ndim() == 2);
     if (hidden_states->device() != runtime.device() || top_k_index->device() != runtime.device() || top_k_weights->device() != runtime.device()) {
         throw std::invalid_argument("Deepseek MoE inputs must belong to the supplied Runtime device");
+    }
+    if (experts_quantized_) {
+        if (!packed_weights_ready_) {
+            throw std::logic_error("DeepseekV2Experts quantized weights were not packed");
+        }
+        auto output = infinilm::runtime::Tensor::empty(runtime, hidden_states->shape(), hidden_states->dtype());
+        infinilm::execution::submit<infini::ops::DeepseekMoeQuant>(
+            runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+            infini::ops::DeepseekMoeQuant::DefaultConfig(runtime.device().type()),
+            output, hidden_states, top_k_index, top_k_weights,
+            w13_, w13_scale_, w2_, w2_scale_,
+            local_moe_intermediate_size_, num_experts_);
+        INFINILM_TRACE_OP(DeepseekMoeQuant, output);
+        if (apply_allreduce && tp_size_ > 1 && communicator_ != nullptr) {
+            infinilm::engine::distributed::allreduce_(runtime, output, output, infinicclSum, communicator_);
+        }
+        return output;
     }
     if (supports_fused_deepseek_moe(hidden_states->device().type())
         && (hidden_states->dtype() == infinilm::runtime::DataType::kBFloat16
@@ -239,7 +361,7 @@ infinilm::runtime::Tensor DeepseekV2Experts::forward(infinilm::runtime::Runtime 
             gate_weights_, up_weights_, down_weights_,
             local_moe_intermediate_size_, num_experts_);
         INFINILM_TRACE_OP(DeepseekMoe, output);
-        if (tp_size_ > 1 && communicator_ != nullptr) {
+        if (apply_allreduce && tp_size_ > 1 && communicator_ != nullptr) {
             infinilm::engine::distributed::allreduce_(runtime, output, output, infinicclSum, communicator_);
         }
         return output;
@@ -263,6 +385,8 @@ DeepseekV2MoE::DeepseekV2MoE(infinilm::runtime::Runtime &runtime,
         throw std::invalid_argument("Invalid explicit Deepseek construction resources");
     }
     try {
+        tp_size_ = static_cast<size_t>(rank_info.tp_size);
+        communicator_ = rank_info.comm;
         gate_ = this->bind_child("gate", std::make_shared<std::remove_reference_t<decltype(*gate_)>>(runtime, model_config));
         experts_ = this->bind_child("experts", std::make_shared<std::remove_reference_t<decltype(*experts_)>>(runtime, model_config, rank_info));
 
@@ -288,17 +412,35 @@ infinilm::runtime::Tensor DeepseekV2MoE::forward(infinilm::runtime::Runtime &run
     const auto shape = hidden_states->shape();
     auto hidden_states_reshaped = hidden_states->view({shape[0] * shape[1], shape[2]});
 
-    auto [routing_weights, selected_experts] = gate_->forward(runtime, hidden_states_reshaped);
-    auto final_hidden_states = experts_->forward(runtime, hidden_states_reshaped, selected_experts, routing_weights)->view(shape);
+    infinilm::runtime::Tensor routing_weights;
+    infinilm::runtime::Tensor selected_experts;
+    std::tie(routing_weights, selected_experts) = gate_->forward(runtime, hidden_states_reshaped);
+    if (has_shared_experts_ && tp_size_ > 1 && communicator_ != nullptr &&
+        experts_->can_merge_allreduce(hidden_states->device().type(), hidden_states->dtype())) {
+        // Merge the routed-expert and shared-expert partial sums locally and
+        // issue a single allreduce instead of two per layer.
+        auto routed_local = experts_->forward_no_allreduce(
+                                runtime, hidden_states_reshaped,
+                                selected_experts, routing_weights)->view(shape);
+        auto shared_local = shared_experts_->forward_no_allreduce(runtime, hidden_states);
+        auto merged = infinilm::runtime::Tensor::empty(runtime, routed_local->shape(), routed_local->dtype());
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), routed_local, shared_local, merged);
+        INFINILM_TRACE_OP(Add, merged);
+        infinilm::engine::distributed::allreduce_(runtime, merged, merged, infinicclSum, communicator_);
+        return merged;
+    }
+    auto final_hidden_states = experts_->forward(
+        runtime, hidden_states_reshaped, selected_experts, routing_weights)->view(shape);
     if (has_shared_experts_) {
         auto shared_out = shared_experts_->forward(runtime, hidden_states);
-        {
-            auto ops_output = infinilm::runtime::Tensor::empty(runtime, final_hidden_states->shape(), final_hidden_states->dtype());
-            infinilm::execution::submit<infini::ops::Add>(
-                runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), final_hidden_states, shared_out, ops_output);
-            INFINILM_TRACE_OP(Add, ops_output);
-            final_hidden_states = std::move(ops_output);
-        }
+        auto ops_output = infinilm::runtime::Tensor::empty(
+            runtime, final_hidden_states->shape(), final_hidden_states->dtype());
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+            final_hidden_states, shared_out, ops_output);
+        INFINILM_TRACE_OP(Add, ops_output);
+        final_hidden_states = std::move(ops_output);
     }
     return final_hidden_states;
 }

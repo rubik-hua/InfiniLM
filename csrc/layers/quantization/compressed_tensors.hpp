@@ -46,4 +46,17 @@ public:
         int tp_rank, int tp_size, int tp_num_heads) const override;
 };
 
+// Loads a compressed-tensors int8 linear (weight + per-channel weight_scale)
+// and, after loading, materializes a dense BF16 weight.  Used for layers such
+// as DeepSeek MLA kv_b_proj whose weights are consumed directly as a BF16
+// matrix by the weight-absorption path instead of going through I8Gemm.
+class CompressedTensorsDequantize : public CompressedTensors {
+public:
+    using CompressedTensors::CompressedTensors;
+
+    std::shared_ptr<BaseQuantization> process_weights_after_loading(
+        infinilm::runtime::Runtime &runtime, ParamsMap &params, bool pre_transpose,
+        int split_dim = -1) const override;
+};
+
 } // namespace infinilm::quantization

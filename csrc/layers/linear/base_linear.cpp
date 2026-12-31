@@ -337,6 +337,21 @@ infinilm::runtime::Tensor BaseLinear::bias() const {
     return infinilm::runtime::Tensor();
 }
 
+infinilm::runtime::Tensor BaseLinear::parameter(const std::string &name) const {
+    auto it = local_weights_.find(name);
+    if (it != local_weights_.end()) {
+        return it->second;
+    }
+    return infinilm::runtime::Tensor();
+}
+
+void BaseLinear::release_weights() {
+    bound_params_.clear();
+    local_weights_.clear();
+    w4_execution_.reset();
+    w4_staged_identity_.reset();
+}
+
 const infinilm::weights::Weight &BaseLinear::get_parameter_ref(const std::string &name) const {
     return local_weights_.at(name);
 }

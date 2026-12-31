@@ -39,6 +39,9 @@ public:
      */
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states) const;
+    // Local shard output without the down-projection row-parallel allreduce.
+    infinilm::runtime::Tensor forward_no_allreduce(infinilm::runtime::Runtime &runtime,
+                                                   const infinilm::runtime::Tensor &hidden_states) const;
 
     std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override {
         auto result = ModelWeights::loading_children();

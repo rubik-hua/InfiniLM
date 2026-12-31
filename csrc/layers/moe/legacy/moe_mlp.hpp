@@ -22,6 +22,14 @@ public:
     infinilm::runtime::Tensor gate_weight() const { return gate_proj_->weight(); }
     infinilm::runtime::Tensor up_weight() const { return up_proj_->weight(); }
     infinilm::runtime::Tensor down_weight() const { return down_proj_->weight(); }
+    infinilm::runtime::Tensor gate_scale() const { return gate_proj_->parameter("weight_scale"); }
+    infinilm::runtime::Tensor up_scale() const { return up_proj_->parameter("weight_scale"); }
+    infinilm::runtime::Tensor down_scale() const { return down_proj_->parameter("weight_scale"); }
+    void release_weights() {
+        gate_proj_->release_weights();
+        up_proj_->release_weights();
+        down_proj_->release_weights();
+    }
     void set_alpha(float alpha) { down_proj_->set_alpha(alpha); }
 
 protected:

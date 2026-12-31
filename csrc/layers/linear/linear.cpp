@@ -85,6 +85,10 @@ infinilm::runtime::Tensor RowParallelLinear::forward(infinilm::runtime::Runtime 
     return BaseLinear::forward(runtime, input);
 }
 
+infinilm::runtime::Tensor RowParallelLinear::forward_no_allreduce(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const {
+    return BaseLinear::forward(runtime, input);
+}
+
 } // namespace infinilm::nn
 
 namespace infinilm::layers::linear {

@@ -45,8 +45,24 @@ public:
                                       const infinilm::runtime::Tensor &hidden_states,
                                       const infinilm::runtime::Tensor &top_k_index,
                                       const infinilm::runtime::Tensor &top_k_weights) const;
+    infinilm::runtime::Tensor forward_no_allreduce(infinilm::runtime::Runtime &runtime,
+                                                   const infinilm::runtime::Tensor &hidden_states,
+                                                   const infinilm::runtime::Tensor &top_k_index,
+                                                   const infinilm::runtime::Tensor &top_k_weights) const;
+
+    void process_weights_after_loading(infinilm::runtime::Runtime &runtime, bool pre_transpose) override;
+
+    // Whether forward_no_allreduce() returns a local partial shard for this
+    // device/dtype (needed before merging routed + shared allreduces).
+    bool can_merge_allreduce(infinilm::runtime::Device::Type device_type,
+                             infinilm::runtime::DataType dtype) const;
 
 protected:
+    infinilm::runtime::Tensor forward_impl_(infinilm::runtime::Runtime &runtime,
+                                            const infinilm::runtime::Tensor &hidden_states,
+                                            const infinilm::runtime::Tensor &top_k_index,
+                                            const infinilm::runtime::Tensor &top_k_weights,
+                                            bool apply_allreduce) const;
     infinilm::runtime::Tensor forward_cpu_routed_(infinilm::runtime::Runtime &runtime,
                                                   const infinilm::runtime::Tensor &hidden_states,
                                                   const infinilm::runtime::Tensor &top_k_index,
@@ -59,6 +75,17 @@ protected:
     size_t hidden_size_{0};
     size_t moe_intermediate_size_{0};
     size_t local_moe_intermediate_size_{0};
+    bool experts_quantized_{false};
+    bool packed_weights_ready_{false};
+    // Per-layer W8A8 packed expert tensors:
+    //   w13       [E, 2*local_inter, hidden] int8
+    //   w13_scale [E, 2*local_inter]         float32
+    //   w2        [E, hidden, local_inter]   int8
+    //   w2_scale  [E, hidden]                float32
+    infinilm::runtime::Tensor w13_;
+    infinilm::runtime::Tensor w13_scale_;
+    infinilm::runtime::Tensor w2_;
+    infinilm::runtime::Tensor w2_scale_;
     size_t num_experts_per_tok_{0};
     size_t num_experts_{0};
     size_t tp_size_{1};
@@ -81,6 +108,8 @@ protected:
     std::shared_ptr<DeepseekV2Experts> experts_;
     std::shared_ptr<DeepseekV2MLP> shared_experts_;
     bool has_shared_experts_{false};
+    size_t tp_size_{1};
+    infinicclComm_t communicator_{nullptr};
 };
 
 } // namespace infinilm::models::deepseek_v2

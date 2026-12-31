@@ -57,11 +57,14 @@ MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfi
     }
 }
 
-infinilm::runtime::Tensor MLP::forward(infinilm::runtime::Runtime &runtime,
-                                       const infinilm::runtime::Tensor &hidden_states) const {
+static infinilm::runtime::Tensor mlp_forward_impl(const std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> &gate_up_proj,
+                                                  const std::shared_ptr<infinilm::layers::linear::RowParallelLinear> &down_proj,
+                                                  infinilm::runtime::Runtime &runtime,
+                                                  const infinilm::runtime::Tensor &hidden_states,
+                                                  bool allreduce) {
     auto hidden_states_mutable = hidden_states;
     // GateUpParallelLinear produces the packed [gate, up] layout expected here.
-    auto gate_up = gate_up_proj_->forward(runtime, hidden_states_mutable);
+    auto gate_up = gate_up_proj->forward(runtime, hidden_states_mutable);
     auto activation_shape = gate_up->shape();
     if (activation_shape.empty() || activation_shape.back() % 2 != 0) {
         throw std::runtime_error("SiluAndMul input last dim must be even.");
@@ -69,7 +72,19 @@ infinilm::runtime::Tensor MLP::forward(infinilm::runtime::Runtime &runtime,
     activation_shape.back() /= 2;
     auto intermediate = infinilm::runtime::Tensor::empty(runtime, activation_shape, gate_up->dtype());
     infinilm::layers::mlp::packed_activation_into(runtime, intermediate, gate_up);
-    auto output = down_proj_->forward(runtime, intermediate);
-    return output;
+    if (allreduce) {
+        return down_proj->forward(runtime, intermediate);
+    }
+    return down_proj->forward_no_allreduce(runtime, intermediate);
+}
+
+infinilm::runtime::Tensor MLP::forward(infinilm::runtime::Runtime &runtime,
+                                       const infinilm::runtime::Tensor &hidden_states) const {
+    return mlp_forward_impl(gate_up_proj_, down_proj_, runtime, hidden_states, true);
+}
+
+infinilm::runtime::Tensor MLP::forward_no_allreduce(infinilm::runtime::Runtime &runtime,
+                                                    const infinilm::runtime::Tensor &hidden_states) const {
+    return mlp_forward_impl(gate_up_proj_, down_proj_, runtime, hidden_states, false);
 }
 } // namespace infinilm::layers::mlp
